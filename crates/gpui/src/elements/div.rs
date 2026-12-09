@@ -1953,16 +1953,30 @@ struct ArenaInteractivity {
 impl Drop for ArenaInteractivity {
     fn drop(&mut self) {
         macro_rules! drop_fields_and_recycle_base_style {
-            ($($(#[$attr:meta])* $field:ident,)*) => {{
+            (
+                vecs: [$($vec:ident,)*],
+                others: [$($(#[$attr:meta])* $field:ident,)*],
+            ) => {{
                 // Lists every field, without `..`, so that a field added to `Interactivity`
                 // fails to compile here until it is added below.
                 let Interactivity {
                     base_style,
+                    $($vec,)*
                     $($(#[$attr])* $field,)*
                 } = &mut *self.interactivity;
                 // SAFETY: `self.interactivity` is not used after this. `base_style` is moved
-                // out once and every other field is dropped once.
+                // out once and every other field is dropped once, except vectors that never
+                // allocated: those own neither memory nor elements (a vector of zero-sized
+                // elements never has a capacity of zero), so not dropping them leaks nothing.
                 let base_style = unsafe { ptr::read(base_style) };
+                $(
+                    // Most divs leave most of their listener vectors untouched. Skipping those
+                    // skips a call into the vector's drop glue, which is not inlined.
+                    if $vec.capacity() != 0 {
+                        // SAFETY: See above.
+                        unsafe { ptr::drop_in_place($vec) };
+                    }
+                )*
                 $(
                     $(#[$attr])*
                     // SAFETY: See above.
@@ -1973,6 +1987,28 @@ impl Drop for ArenaInteractivity {
         }
 
         drop_fields_and_recycle_base_style!(
+            vecs: [
+            drag_over_styles,
+            group_drag_over_styles,
+            mouse_down_listeners,
+            mouse_up_listeners,
+            mouse_pressure_listeners,
+            mouse_move_listeners,
+            mouse_exit_listeners,
+            file_drop_exit_listeners,
+            scroll_listeners,
+            pinch_listeners,
+            back_gesture_listeners,
+            key_down_listeners,
+            key_up_listeners,
+            modifiers_changed_listeners,
+            action_listeners,
+            drop_listeners,
+            click_listeners,
+            aux_click_listeners,
+            a11y_action_listeners,
+            ],
+            others: [
             element_id,
             active,
             hovered,
@@ -1993,25 +2029,7 @@ impl Drop for ArenaInteractivity {
             group_hover_style,
             active_style,
             group_active_style,
-            drag_over_styles,
-            group_drag_over_styles,
-            mouse_down_listeners,
-            mouse_up_listeners,
-            mouse_pressure_listeners,
-            mouse_move_listeners,
-            mouse_exit_listeners,
-            file_drop_exit_listeners,
-            scroll_listeners,
-            pinch_listeners,
-            back_gesture_listeners,
-            key_down_listeners,
-            key_up_listeners,
-            modifiers_changed_listeners,
-            action_listeners,
-            drop_listeners,
             can_drop_predicate,
-            click_listeners,
-            aux_click_listeners,
             drag_listener,
             hover_listener,
             hover_listener_mode,
@@ -2022,7 +2040,6 @@ impl Drop for ArenaInteractivity {
             tab_index,
             tab_group,
             tab_stop,
-            a11y_action_listeners,
             a11y_synthetic_children,
             report_active_descendant_focus,
             override_role,
@@ -2031,6 +2048,7 @@ impl Drop for ArenaInteractivity {
             source_location,
             #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_selector,
+            ],
         );
     }
 }
@@ -6510,9 +6528,19 @@ mod tests {
         interactivity.interactivity.hover_listener = Some(Box::new(move |_, _, _| {
             let _ = &captured;
         }));
+        let captured = witness.clone();
+        interactivity
+            .interactivity
+            .key_up_listeners
+            .push(Box::new(move |_, _, _, _| {
+                let _ = &captured;
+            }));
+        // Allocated but empty: still freed, though most listener vectors never allocate and
+        // are skipped.
+        interactivity.interactivity.scroll_listeners.reserve(4);
         interactivity.interactivity.group = Some("group".into());
         drop(interactivity);
-        assert_eq!(Rc::strong_count(&witness), 3);
+        assert_eq!(Rc::strong_count(&witness), 4);
 
         arena.clear();
         assert_eq!(Rc::strong_count(&witness), 1);
