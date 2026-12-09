@@ -17,7 +17,8 @@
 //!
 //! Each benchmark measures one kind of frame that dominates real use: a full
 //! refresh, a cursor blink, typing with a completion menu open, scrolling an editor,
-//! moving the selection in the file tree, streaming a chat reply, hovering,
+//! moving the selection in the file tree, streaming a chat reply (also into one
+//! long paragraph, whose cost grows with the paragraph), hovering,
 //! drag-resizing the window, and zooming the font size.
 //! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts.
 //!
@@ -53,6 +54,13 @@ const PROJECT_ROW_HEIGHT: f32 = 26.;
 const FILE_LINE_COUNT: usize = 2_000;
 const PROJECT_ENTRY_COUNT: usize = 600;
 const CHAT_MESSAGE_COUNT: usize = 24;
+/// Words in the paragraph that `agent-streaming-long` streams into: a reply that is
+/// one long wall of prose, which is re-laid out whole for every token.
+const LONG_PARAGRAPH_WORDS: usize = 1_000;
+/// Words streamed into the long paragraph before it starts over from its first
+/// `LONG_PARAGRAPH_WORDS`, so its length, and the cost of a frame, stay about the same
+/// however many frames are measured.
+const LONG_STREAM_WORDS: usize = 64;
 const TABS_PER_PANE: usize = 7;
 
 const ICON_NAMES: &[&str] = &[
@@ -1353,6 +1361,8 @@ struct AgentPanel {
     messages: std::rc::Rc<std::cell::RefCell<Vec<ChatMessage>>>,
     list_state: ListState,
     streamed_words: usize,
+    /// The long paragraph streaming starts over from, in `agent-streaming-long`.
+    long_paragraph: Option<SharedString>,
 }
 
 impl AgentPanel {
@@ -1363,7 +1373,19 @@ impl AgentPanel {
             messages: std::rc::Rc::new(std::cell::RefCell::new(messages)),
             list_state,
             streamed_words: 0,
+            long_paragraph: None,
         }
+    }
+
+    /// Replaces the paragraph streamed into with a long one.
+    fn start_long_paragraph(&mut self) {
+        let paragraph: SharedString =
+            generate_paragraph(&mut Rng(0x5851_f42d), LONG_PARAGRAPH_WORDS).into();
+        let mut messages = self.messages.borrow_mut();
+        let last = messages.len() - 1;
+        messages[last].paragraphs.push(paragraph.clone());
+        self.long_paragraph = Some(paragraph);
+        self.list_state.splice(last..last + 1, 1);
     }
 
     fn stream_word(&mut self) {
@@ -1372,6 +1394,11 @@ impl AgentPanel {
         let Some(paragraph) = messages[last].paragraphs.last_mut() else {
             return;
         };
+        if let Some(long_paragraph) = &self.long_paragraph
+            && self.streamed_words.is_multiple_of(LONG_STREAM_WORDS)
+        {
+            *paragraph = long_paragraph.clone();
+        }
         let word = WORDS[self.streamed_words % WORDS.len()];
         *paragraph = format!("{paragraph} {word}").into();
         self.streamed_words += 1;
@@ -1657,6 +1684,7 @@ enum Scenario {
     EditorScroll,
     ProjectPanelNavigation,
     AgentStreaming,
+    AgentStreamingLong,
     Hover,
     WindowResize,
     FontZoom,
@@ -1671,6 +1699,7 @@ impl fmt::Display for Scenario {
             Scenario::EditorScroll => "editor-scroll",
             Scenario::ProjectPanelNavigation => "project-panel-navigation",
             Scenario::AgentStreaming => "agent-streaming",
+            Scenario::AgentStreamingLong => "agent-streaming-long",
             Scenario::Hover => "hover",
             Scenario::WindowResize => "window-resize",
             Scenario::FontZoom => "font-zoom",
@@ -1686,6 +1715,7 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::EditorScroll,
         Scenario::ProjectPanelNavigation,
         Scenario::AgentStreaming,
+        Scenario::AgentStreamingLong,
         Scenario::Hover,
         Scenario::WindowResize,
         Scenario::FontZoom,
@@ -1820,6 +1850,15 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
         });
         cx.run_until_idle();
     }
+    if matches!(scenario, Scenario::AgentStreamingLong) {
+        window.update(|_, cx| {
+            agent_panel.update(cx, |agent_panel, cx| {
+                agent_panel.start_long_paragraph();
+                cx.notify();
+            })
+        });
+        cx.run_until_idle();
+    }
 
     let (glyphs, quads, shadows, paths, viewport) = window.update(|window, _| {
         let scene = window.rendered_scene();
@@ -1886,7 +1925,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
                 cx.notify();
             })
         }
-        Scenario::AgentStreaming => {
+        Scenario::AgentStreaming | Scenario::AgentStreamingLong => {
             cx.bench_renderer(agent_panel.clone(), |agent_panel, window, cx| {
                 step += 1;
                 digest_scene(scenario, step, window);
@@ -1925,7 +1964,9 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             Scenario::Typing => editor.read(cx).edits,
             Scenario::EditorScroll => editor.read(cx).scrolls,
             Scenario::ProjectPanelNavigation => project_panel.read(cx).navigations,
-            Scenario::AgentStreaming => agent_panel.read(cx).streamed_words,
+            Scenario::AgentStreaming | Scenario::AgentStreamingLong => {
+                agent_panel.read(cx).streamed_words
+            }
             Scenario::FontZoom => workspace.read(cx).zooms,
             Scenario::WindowResize => {
                 assert_eq!(window.viewport_size(), resize_viewport(step));
