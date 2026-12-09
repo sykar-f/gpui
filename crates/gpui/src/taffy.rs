@@ -6,7 +6,7 @@ use crate::{
         round_to_device_pixel,
     },
 };
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::FxHashMap;
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
@@ -139,11 +139,55 @@ pub struct TaffyLayoutEngine {
     /// Keeps layout nodes alive from one frame to the next, so Taffy's layout cache can
     /// skip subtrees whose styles and children didn't change.
     cache: LayoutCache,
-    absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
-    /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
-    absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
-    computed_layouts: FxHashSet<LayoutId>,
+    /// This frame's absolute bounds and layout roots, indexed by node slot.
+    frame_nodes: Vec<FrameNode>,
+    /// Marks the parts of `frame_nodes` computed this frame. Changed at the end of each
+    /// frame, which makes every entry stale, and whenever nodes are removed, so a slot's
+    /// entry always describes the node that holds the slot now.
+    frame_stamp: u64,
     layout_bounds_scratch_space: Vec<LayoutId>,
+}
+
+/// What [`TaffyLayoutEngine`] computed for one node this frame.
+#[derive(Clone, Copy)]
+struct FrameNode {
+    /// The node holding the slot when this entry was written.
+    id: NodeId,
+    /// The frame stamp `bounds` and `outer_origin` were computed at.
+    bounds_stamp: u64,
+    /// The frame stamp the node was last laid out as a root at.
+    root_stamp: u64,
+    bounds: Bounds<Pixels>,
+    /// Unrounded absolute border-box top-left coordinate in device pixels.
+    outer_origin: Point<f32>,
+}
+
+impl FrameNode {
+    /// An entry with nothing computed, for a slot no node has used yet.
+    const VACANT: Self = Self {
+        // Slot map keys have a nonzero version, so no node has this id.
+        id: NodeId::new(0),
+        bounds_stamp: 0,
+        root_stamp: 0,
+        bounds: Bounds {
+            origin: Point {
+                x: Pixels(0.),
+                y: Pixels(0.),
+            },
+            size: Size {
+                width: Pixels(0.),
+                height: Pixels(0.),
+            },
+        },
+        outer_origin: Point { x: 0., y: 0. },
+    };
+}
+
+/// The index of a node's slot in the Taffy tree's slot map, which reuses the slots of
+/// removed nodes.
+fn slot_index(id: NodeId) -> usize {
+    // A slot map key's FFI form holds its index in the low 32 bits.
+    u64::from(id) as u32 as usize
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -194,9 +238,8 @@ impl TaffyLayoutEngine {
             taffy,
             contexts: SecondaryMap::new(),
             cache: LayoutCache::default(),
-            absolute_layout_bounds: FxHashMap::default(),
-            absolute_outer_origins: FxHashMap::default(),
-            computed_layouts: FxHashSet::default(),
+            frame_nodes: Vec::new(),
+            frame_stamp: 1,
             layout_bounds_scratch_space: Vec::new(),
         }
     }
@@ -207,9 +250,7 @@ impl TaffyLayoutEngine {
         self.taffy.clear();
         self.contexts.clear();
         self.cache = LayoutCache::default();
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
-        self.computed_layouts.clear();
+        self.frame_stamp += 1;
     }
 
     /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
@@ -235,9 +276,24 @@ impl TaffyLayoutEngine {
     pub fn clear(&mut self) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
-        self.computed_layouts.clear();
+        self.frame_stamp += 1;
+    }
+
+    /// The node's entry in `frame_nodes`, emptied if it described an earlier holder of
+    /// the node's slot.
+    fn frame_node(&mut self, id: NodeId) -> &mut FrameNode {
+        let slot = slot_index(id);
+        if slot >= self.frame_nodes.len() {
+            self.frame_nodes.resize(slot + 1, FrameNode::VACANT);
+        }
+        let node = &mut self.frame_nodes[slot];
+        if node.id != id {
+            *node = FrameNode {
+                id,
+                ..FrameNode::VACANT
+            };
+        }
+        node
     }
 
     pub fn request_layout(
@@ -481,19 +537,20 @@ impl TaffyLayoutEngine {
             self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
         }
 
-        if !self.computed_layouts.insert(id) {
+        let stamp = self.frame_stamp;
+        let root = self.frame_node(id.0);
+        if root.root_stamp != stamp {
+            root.root_stamp = stamp;
+        } else {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
-                self.absolute_layout_bounds.remove(&id);
-                self.absolute_outer_origins.remove(&id);
-                stack.extend(
-                    self.taffy
-                        .children(id.into())
-                        .expect(EXPECT_MESSAGE)
-                        .into_iter()
-                        .map(LayoutId::from),
-                );
+                if let Some(node) = self.frame_nodes.get_mut(slot_index(id.0))
+                    && node.id == id.0
+                {
+                    node.bounds_stamp = 0;
+                }
+                stack.extend(self.taffy.child_ids(id.into()).map(LayoutId::from));
             }
         }
 
@@ -637,8 +694,12 @@ impl TaffyLayoutEngine {
     // 1dp residual into descendants.
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
-            return layout;
+        let stamp = self.frame_stamp;
+        if let Some(node) = self.frame_nodes.get(slot_index(id.0))
+            && node.id == id.0
+            && node.bounds_stamp == stamp
+        {
+            return node.bounds;
         }
 
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
@@ -648,18 +709,16 @@ impl TaffyLayoutEngine {
 
         let absolute_outer_origin = match parent {
             Some(parent_id) => {
-                let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = *self
-                    .absolute_outer_origins
-                    .get(&parent_id)
-                    .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+                self.layout_bounds(parent_id.into(), scale_factor);
+                let parent = &self.frame_nodes[slot_index(parent_id)];
+                debug_assert!(
+                    parent.id == parent_id && parent.bounds_stamp == stamp,
+                    "parent absolute outer origin should be cached"
+                );
+                parent.outer_origin + Point::from(layout_location)
             }
             None => Point::from(layout_location),
         };
-        self.absolute_outer_origins
-            .insert(id, absolute_outer_origin);
 
         let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
         let snapped_bounds = Bounds::from_corners(
@@ -668,7 +727,10 @@ impl TaffyLayoutEngine {
         );
 
         let bounds = (snapped_bounds / scale_factor).map(Pixels);
-        self.absolute_layout_bounds.insert(id, bounds);
+        let node = self.frame_node(id.0);
+        node.bounds_stamp = stamp;
+        node.bounds = bounds;
+        node.outer_origin = absolute_outer_origin;
         bounds
     }
 }
@@ -1137,12 +1199,16 @@ mod tests {
     use super::*;
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
-        InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, TestAppContext, div, px,
+        InspectorElementId, InteractiveElement as _, IntoElement, ListAlignment, ListOffset,
+        ListState, ParentElement as _, Render, Styled as _, TestAppContext,
+        UniformListScrollHandle, canvas, div, list, point, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
-        rems,
+        relative, rems, uniform_list,
     };
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     type Frame = Box<dyn Fn(&mut Window) -> AnyElement>;
 
@@ -1613,6 +1679,263 @@ mod tests {
             node_counts.windows(2).all(|pair| pair[0] == pair[1]),
             "{node_counts:?}"
         );
+    }
+
+    /// A row whose layout differs by index: a text and a measured leaf whose sizes
+    /// depend on it, each counting its measurements in `measurements[ix]`.
+    fn list_row(ix: usize, measurements: &[Rc<Cell<usize>>]) -> AnyElement {
+        div()
+            .flex()
+            .h(px(20.))
+            .debug_selector(move || format!("row-{ix}"))
+            .child(
+                div()
+                    .w(px(10. + (ix % 7) as f32 * 3.))
+                    .debug_selector(move || format!("label-{ix}"))
+                    .child(format!("{ix}")),
+            )
+            .child(div().debug_selector(move || format!("leaf-{ix}")).child(
+                MeasuredLeaf::with_counter(
+                    size(px(5. + (ix % 5) as f32), px(8. + (ix % 3) as f32)),
+                    measurements[ix].clone(),
+                ),
+            ))
+            .into_any_element()
+    }
+
+    fn row_counters(count: usize) -> Rc<Vec<Rc<Cell<usize>>>> {
+        Rc::new((0..count).map(|_| Rc::new(Cell::new(0))).collect())
+    }
+
+    /// The indices of the rows measured since the counters were last reset.
+    fn measured_rows(measurements: &[Rc<Cell<usize>>]) -> Vec<usize> {
+        let measured = measurements
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| count.get() > 0)
+            .map(|(ix, _)| ix)
+            .collect();
+        for count in measurements {
+            count.set(0);
+        }
+        measured
+    }
+
+    fn uniform_list_scrolled_to(scroll_top: f32, measurements: Rc<Vec<Rc<Cell<usize>>>>) -> Frame {
+        frame(move |_| {
+            let handle = UniformListScrollHandle::new();
+            handle
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.), px(-scroll_top)));
+            let measurements = measurements.clone();
+            div()
+                .flex()
+                .flex_col()
+                .debug_selector(|| "root".into())
+                .child(
+                    uniform_list("rows", measurements.len(), move |range, _, _| {
+                        range.map(|ix| list_row(ix, &measurements)).collect()
+                    })
+                    .track_scroll(&handle)
+                    .h(px(200.)),
+                )
+                .into_any_element()
+        })
+    }
+
+    #[crate::test]
+    fn scrolled_uniform_list_matches_uncached(cx: &mut TestAppContext) {
+        let measurements = row_counters(100);
+        let frames = [0., 12., 24., 20., 220., 232., 8., 0., 1600., 1612.]
+            .into_iter()
+            .map(|scroll_top| uniform_list_scrolled_to(scroll_top, measurements.clone()))
+            .collect();
+        assert_frames_match_uncached(cx, frames);
+    }
+
+    #[crate::test]
+    fn scrolled_uniform_list_items_keep_their_layout_nodes(cx: &mut TestAppContext) {
+        let measurements = row_counters(100);
+        let frames = [0., 0., 20., 40., 40., 20.]
+            .into_iter()
+            .map(|scroll_top| uniform_list_scrolled_to(scroll_top, measurements.clone()))
+            .collect();
+        let measured = assert_frames_match_uncached_with(
+            cx,
+            frames,
+            |_| {
+                measured_rows(&measurements);
+            },
+            |_| measured_rows(&measurements),
+        );
+        // Each 20px step scrolls one row into the 200px viewport; it is the only row
+        // laid out from scratch. Row 1 scrolled out two frames before it comes back, so
+        // its nodes were evicted. Row 0 keeps its nodes for sizing the list.
+        let expected: [&[usize]; 6] = [&[], &[], &[10], &[11], &[], &[1]];
+        assert_eq!(measured, expected);
+    }
+
+    #[crate::test]
+    fn scrolled_uniform_list_does_not_accumulate_layout_nodes(cx: &mut TestAppContext) {
+        let measurements = row_counters(1000);
+        let scroll_top = Rc::new(Cell::new(0.));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let scroll_top = scroll_top.clone();
+            move |_, _| FrameView {
+                frame: Rc::new(Cell::new(0)),
+                frames: Rc::new(vec![frame(move |window| {
+                    (uniform_list_scrolled_to(scroll_top.get(), measurements.clone()))(window)
+                })]),
+            }
+        });
+        let mut node_counts = Vec::new();
+        for step in 0..30 {
+            scroll_top.set(step as f32 * 20.);
+            let node_count = cx
+                .update_window(window.into(), |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    window.layout_node_count()
+                })
+                .expect("window should remain open");
+            node_counts.push(node_count);
+        }
+        // Rows scrolled out are evicted, so the tree stays the size of one frame
+        // plus the nodes kept for reuse.
+        assert!(
+            node_counts[2..].windows(2).all(|pair| pair[0] == pair[1]),
+            "{node_counts:?}"
+        );
+    }
+
+    fn list_scrolled_to(
+        item_ix: usize,
+        offset_in_item: f32,
+        states: Rc<RefCell<FxHashMap<AnyWindowHandle, ListState>>>,
+        measurements: Rc<Vec<Rc<Cell<usize>>>>,
+    ) -> Frame {
+        frame(move |window| {
+            let state = states
+                .borrow_mut()
+                .entry(window.window_handle())
+                .or_insert_with(|| ListState::new(measurements.len(), ListAlignment::Top, px(30.)))
+                .clone();
+            state.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(offset_in_item),
+            });
+            let measurements = measurements.clone();
+            div()
+                .flex()
+                .flex_col()
+                .debug_selector(|| "root".into())
+                .child(
+                    list(state, move |ix, _, _| list_row(ix, &measurements))
+                        .w(px(300.))
+                        .h(px(200.)),
+                )
+                .into_any_element()
+        })
+    }
+
+    #[crate::test]
+    fn scrolled_list_matches_uncached(cx: &mut TestAppContext) {
+        let measurements = row_counters(100);
+        let states = Rc::new(RefCell::new(FxHashMap::default()));
+        let frames = [
+            (0, 0.),
+            (0, 12.),
+            (1, 4.),
+            (1, 0.),
+            (11, 0.),
+            (11, 12.),
+            (0, 8.),
+            (80, 0.),
+            (80, 12.),
+        ]
+        .into_iter()
+        .map(|(item_ix, offset)| {
+            list_scrolled_to(item_ix, offset, states.clone(), measurements.clone())
+        })
+        .collect();
+        assert_frames_match_uncached(cx, frames);
+    }
+
+    #[crate::test]
+    fn scrolled_list_items_keep_their_layout_nodes(cx: &mut TestAppContext) {
+        let measurements = row_counters(100);
+        let states = Rc::new(RefCell::new(FxHashMap::default()));
+        let frames = [(0, 0.), (0, 0.), (1, 0.), (2, 0.), (2, 0.)]
+            .into_iter()
+            .map(|(item_ix, offset)| {
+                list_scrolled_to(item_ix, offset, states.clone(), measurements.clone())
+            })
+            .collect();
+        let measured = assert_frames_match_uncached_with(
+            cx,
+            frames,
+            |_| {
+                measured_rows(&measurements);
+            },
+            |_| measured_rows(&measurements),
+        );
+        // The list lays out the rows in its 200px viewport every frame, and rows in the
+        // 30px of overdraw below it only until their size is known. Each 20px step lays
+        // out one row that entered the viewport after leaving the overdraw unrendered,
+        // and one row that entered the overdraw.
+        let expected: [&[usize]; 5] = [&[], &[], &[10, 12], &[11, 13], &[]];
+        assert_eq!(measured, expected);
+    }
+
+    #[crate::test]
+    fn root_laid_out_twice_in_a_frame_reports_its_second_layout(cx: &mut TestAppContext) {
+        let sizes = Rc::new(RefCell::new(Vec::new()));
+        let frames = vec![frame({
+            let sizes = sizes.clone();
+            move |_| {
+                let sizes = sizes.clone();
+                canvas(
+                    move |bounds, window, cx| {
+                        let mut element = div()
+                            .w(relative(0.5))
+                            .child(
+                                div()
+                                    .w(relative(0.5))
+                                    .h(px(10.))
+                                    .debug_selector(|| "quarter".into()),
+                            )
+                            .into_any_element();
+                        let mut sizes = sizes.borrow_mut();
+                        sizes.clear();
+                        for width in [100., 300.] {
+                            let available_space = size(
+                                AvailableSpace::Definite(px(width)),
+                                AvailableSpace::MinContent,
+                            );
+                            sizes.push(element.layout_as_root(available_space, window, cx));
+                        }
+                        element.prepaint_at(bounds.origin, window, cx);
+                        element
+                    },
+                    |_, mut element, window, cx| element.paint(window, cx),
+                )
+                .size_full()
+                .into_any_element()
+            }
+        })];
+        let quarter = assert_frames_match_uncached_with(
+            cx,
+            frames,
+            |_| {},
+            |window| window.rendered_frame.debug_bounds["quarter"],
+        );
+        assert_eq!(
+            *sizes.borrow(),
+            [size(px(50.), px(10.)), size(px(150.), px(10.))]
+        );
+        assert_eq!(quarter[0].size, size(px(75.), px(10.)));
     }
 
     #[test]

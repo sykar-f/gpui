@@ -509,8 +509,17 @@ impl Element for UniformList {
                                 AvailableSpace::Definite(available_width),
                                 AvailableSpace::Definite(item_height),
                             );
-                            item.layout_as_root(available_space, window, cx);
-                            item.prepaint_at(item_origin, window, cx);
+                            // Keyed by index, an item keeps its layout nodes as the list
+                            // scrolls.
+                            let item_ix = if y_flipped {
+                                self.item_count - 1 - ix
+                            } else {
+                                ix
+                            };
+                            window.with_layout_scope_salt(item_ix as u64, |window| {
+                                item.layout_as_root(available_space, window, cx);
+                                item.prepaint_at(item_origin, window, cx);
+                            });
                             frame_state.items.push(item);
                         }
 
@@ -672,7 +681,9 @@ impl UniformList {
             }),
             AvailableSpace::MinContent,
         );
-        item_to_measure.layout_as_root(available_space, window, cx)
+        window.with_layout_scope_salt(item_ix as u64, |window| {
+            item_to_measure.layout_as_root(available_space, window, cx)
+        })
     }
 
     /// Track and render scroll state of this list with reference to the given scroll handle.

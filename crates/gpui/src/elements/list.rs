@@ -19,6 +19,22 @@ use sum_tree::{Bias, SumTree};
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
 
+/// Renders item `ix` and lays it out as a root, keyed by its index so it keeps its layout
+/// nodes while the items before it scroll in and out.
+fn layout_item(
+    render_item: &mut RenderItemFn,
+    ix: usize,
+    available_space: Size<AvailableSpace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (AnyElement, Size<Pixels>) {
+    window.with_layout_scope_salt(ix as u64, |window| {
+        let mut element = render_item(ix, window, cx);
+        let size = element.layout_as_root(available_space, window, cx);
+        (element, size)
+    })
+}
+
 /// Construct a new list element
 pub fn list(
     state: ListState,
@@ -1013,8 +1029,7 @@ impl StateInner {
         let mut all_ready = true;
         let measured_items = self.items.iter().enumerate().map(|(ix, item)| {
             let size = item.size().unwrap_or_else(|| {
-                let mut element = render_item(ix, window, cx);
-                element.layout_as_root(available_item_space, window, cx)
+                layout_item(render_item, ix, available_item_space, window, cx).1
             });
 
             let ready = self.is_item_ready(ix, cx);
@@ -1082,8 +1097,8 @@ impl StateInner {
             {
                 (size, self.is_item_ready(item_index, cx))
             } else {
-                let mut element = render_item(item_index, window, cx);
-                let element_size = element.layout_as_root(available_item_space, window, cx);
+                let (element, element_size) =
+                    layout_item(render_item, item_index, available_item_space, window, cx);
                 let ready = self.is_item_ready(item_index, cx);
                 if ix == 0
                     && ready
@@ -1132,8 +1147,8 @@ impl StateInner {
                 cursor.prev();
                 if let Some(item) = cursor.item() {
                     let item_index = cursor.start().0;
-                    let mut element = render_item(item_index, window, cx);
-                    let element_size = element.layout_as_root(available_item_space, window, cx);
+                    let (element, element_size) =
+                        layout_item(render_item, item_index, available_item_space, window, cx);
                     let ready = self.is_item_ready(item_index, cx);
                     provisional |= !ready;
                     rendered_height += element_size.height;
@@ -1193,8 +1208,8 @@ impl StateInner {
                     let size = if let ListItem::Measured { size, .. } = item {
                         *size
                     } else {
-                        let mut element = render_item(cursor.start().0, window, cx);
-                        element.layout_as_root(available_item_space, window, cx)
+                        let ix = cursor.start().0;
+                        layout_item(render_item, ix, available_item_space, window, cx).1
                     };
 
                     leading_overdraw += size.height;
@@ -1235,8 +1250,8 @@ impl StateInner {
             while let Some(item) = cursor.item() {
                 if item.contains_focused(window, cx) {
                     let item_index = cursor.start().0;
-                    let mut element = render_item(cursor.start().0, window, cx);
-                    let size = element.layout_as_root(available_item_space, window, cx);
+                    let (element, size) =
+                        layout_item(render_item, item_index, available_item_space, window, cx);
                     item_layouts.push_back(ItemLayout {
                         index: item_index,
                         element,
@@ -1291,7 +1306,9 @@ impl StateInner {
                 item_origin.y -= layout_response.scroll_top.offset_in_item;
                 for item in &mut layout_response.item_layouts {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        item.element.prepaint_at(item_origin, window, cx);
+                        window.with_layout_scope_salt(item.index as u64, |window| {
+                            item.element.prepaint_at(item_origin, window, cx);
+                        });
                     });
 
                     if let Some(autoscroll_bounds) = window.take_autoscroll()
@@ -1315,10 +1332,17 @@ impl StateInner {
                                         break;
                                     };
                                     let size = prev_item.size().unwrap_or_else(|| {
-                                        let mut element = render_item(cursor.start().0, window, cx);
                                         let item_available_size =
                                             size(item_width.into(), AvailableSpace::MinContent);
-                                        element.layout_as_root(item_available_size, window, cx)
+                                        let ix = cursor.start().0;
+                                        layout_item(
+                                            render_item,
+                                            ix,
+                                            item_available_size,
+                                            window,
+                                            cx,
+                                        )
+                                        .1
                                     });
                                     item_ix = cursor.start().0;
                                     offset_in_item += size.height;
@@ -1343,10 +1367,10 @@ impl StateInner {
                                 let Some(item) = cursor.item() else { break };
 
                                 let size = item.size().unwrap_or_else(|| {
-                                    let mut item = render_item(cursor.start().0, window, cx);
                                     let item_available_size =
                                         size(item_width.into(), AvailableSpace::MinContent);
-                                    item.layout_as_root(item_available_size, window, cx)
+                                    let ix = cursor.start().0;
+                                    layout_item(render_item, ix, item_available_size, window, cx).1
                                 });
                                 height -= size.height;
                             }

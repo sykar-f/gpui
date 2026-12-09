@@ -1537,6 +1537,8 @@ pub struct Window {
     layout_engine: Option<TaffyLayoutEngine>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
+    /// Mixed into the scope of layout requests by [`Self::with_layout_scope_salt`].
+    layout_scope_salt: Option<u64>,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
@@ -2746,6 +2748,7 @@ impl Window {
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,
             element_id_stack: ElementIdStack::default(),
+            layout_scope_salt: None,
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
@@ -6138,7 +6141,7 @@ impl Window {
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
 
-        let scope = self.element_id_stack.hash();
+        let scope = self.layout_scope();
         self.layout_engine.as_mut().unwrap().request_layout(
             scope,
             &style,
@@ -6228,7 +6231,7 @@ impl Window {
 
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
-        let scope = self.element_id_stack.hash();
+        let scope = self.layout_scope();
         self.layout_engine.as_mut().unwrap().request_keyed_measure(
             scope,
             style,
@@ -6238,6 +6241,38 @@ impl Window {
             reuse,
             measure,
         )
+    }
+
+    /// The scope that layout nodes requested now are matched to retained nodes in.
+    fn layout_scope(&self) -> PathHash {
+        let scope = self.element_id_stack.hash();
+        match self.layout_scope_salt {
+            Some(salt) => scope.extend(&ElementId::Integer(salt)),
+            None => scope,
+        }
+    }
+
+    /// Runs `f` with `salt` mixed into the scope of the layout nodes it requests, without
+    /// changing element IDs. Virtualized lists pass each item's index, so an item keeps
+    /// its retained layout nodes when the items before it change.
+    pub(crate) fn with_layout_scope_salt<R>(
+        &mut self,
+        salt: u64,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        use std::hash::Hasher as _;
+        let previous = self.layout_scope_salt;
+        self.layout_scope_salt = Some(match previous {
+            Some(previous) => {
+                let mut hasher = gpui_util::collections::FxHasher::with_seed(previous as usize);
+                hasher.write_u64(salt);
+                hasher.finish()
+            }
+            None => salt,
+        });
+        let result = f(self);
+        self.layout_scope_salt = previous;
+        result
     }
 
     /// Drops the layout nodes kept from earlier frames, so the next frame builds its
