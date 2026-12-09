@@ -190,16 +190,24 @@ fn slot_index(id: NodeId) -> usize {
     u64::from(id) as u32 as usize
 }
 
-/// Layout nodes requested by elements under one element ID path, in request order.
+/// How many of a scope's later nodes a request looks through for its position, which
+/// bounds the cost of a frame whose elements all moved to new positions.
+const POSITION_LOOKAHEAD: usize = 64;
+
+/// Layout nodes requested by elements under one element ID path, in request order, with
+/// the position of the element below that path (see [`crate::LayoutPosition`]).
 ///
-/// Elements without IDs are distinguished only by their order within the nearest ancestor
-/// with one. Which node a request reuses only affects how much of Taffy's cache survives:
-/// a reused node's style, children and measure function are always brought up to date.
+/// A request reuses the node at its ordinal when that node was requested at the same
+/// position last frame. Otherwise it looks for its position among the next nodes,
+/// so that an element appearing or disappearing doesn't shift the nodes of every later
+/// element, and takes a new node if it finds none. Which node a request reuses only
+/// affects how much of Taffy's cache survives: a reused node's style, children and
+/// measure function are always brought up to date.
 #[derive(Default)]
 struct LayoutScope {
     /// How many of `nodes` were requested this frame.
     requested: usize,
-    nodes: SmallVec<[NodeId; 4]>,
+    nodes: SmallVec<[(u64, NodeId); 4]>,
 }
 
 struct CachedNode {
@@ -298,13 +306,13 @@ impl TaffyLayoutEngine {
 
     pub fn request_layout(
         &mut self,
-        scope: PathHash,
+        (scope, position): (PathHash, u64),
         style: &Style,
         rem_size: Pixels,
         scale_factor: f32,
         children: &[LayoutId],
     ) -> LayoutId {
-        let id = self.acquire_node(scope, style, rem_size, scale_factor, children);
+        let id = self.acquire_node((scope, position), style, rem_size, scale_factor, children);
         if self.contexts.remove(node_key(id)).is_some() {
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
@@ -314,7 +322,7 @@ impl TaffyLayoutEngine {
     /// See [`Window::request_keyed_measure`].
     pub(crate) fn request_keyed_measure<K, F>(
         &mut self,
-        scope: PathHash,
+        (scope, position): (PathHash, u64),
         style: &Style,
         rem_size: Pixels,
         scale_factor: f32,
@@ -334,7 +342,7 @@ impl TaffyLayoutEngine {
             ) -> Size<Pixels>
             + 'static,
     {
-        let id = self.acquire_node(scope, style, rem_size, scale_factor, &[]);
+        let id = self.acquire_node((scope, position), style, rem_size, scale_factor, &[]);
         let key_id = node_key(id);
         // A measure that measures the same as the node's previous one keeps the sizes
         // Taffy cached from it; any other must invalidate them. Updating a same-type
@@ -359,7 +367,7 @@ impl TaffyLayoutEngine {
 
     fn acquire_node(
         &mut self,
-        scope: PathHash,
+        (scope, position): (PathHash, u64),
         style: &Style,
         rem_size: Pixels,
         scale_factor: f32,
@@ -374,7 +382,21 @@ impl TaffyLayoutEngine {
         let scope = cache.scopes.entry(scope).or_default();
         let ordinal = scope.requested;
         scope.requested += 1;
-        let id = if let Some(&id) = scope.nodes.get(ordinal) {
+        let retained = match scope.nodes.get(ordinal) {
+            Some(&(retained_position, id)) if retained_position == position => Some(id),
+            Some(_) => {
+                let later = scope.nodes[ordinal + 1..]
+                    .iter()
+                    .take(POSITION_LOOKAHEAD)
+                    .position(|&(retained_position, _)| retained_position == position);
+                later.map(|offset| {
+                    scope.nodes.swap(ordinal, ordinal + 1 + offset);
+                    scope.nodes[ordinal].1
+                })
+            }
+            None => None,
+        };
+        let id = if let Some(id) = retained {
             let node = &mut cache.nodes[node_key(id)];
             debug_assert_ne!(
                 node.frame, frame,
@@ -415,7 +437,7 @@ impl TaffyLayoutEngine {
                 // Unlike `new_with_children`, this detaches children from their previous parents.
                 taffy.set_children(id, children).expect(EXPECT_MESSAGE);
             }
-            scope.nodes.push(id);
+            scope.nodes.insert(ordinal, (position, id));
             id
         };
 
@@ -749,7 +771,7 @@ impl LayoutCache {
         let free_nodes = &mut self.free_nodes;
         self.scopes.retain(|_, scope| {
             let requested = std::mem::take(&mut scope.requested);
-            free_nodes.extend(scope.nodes.drain(requested..));
+            free_nodes.extend(scope.nodes.drain(requested..).map(|(_, id)| id));
             requested > 0
         });
 
@@ -1370,16 +1392,21 @@ mod tests {
 
     #[crate::test]
     fn stretched_root_style_is_restored_when_its_node_is_reused(cx: &mut TestAppContext) {
-        // Elements without IDs are matched by request order, and children request first,
-        // so the second frame's child reuses the first frame's root node.
+        // The second frame's child has the first frame's root's ID path and position, so it
+        // reuses the root's node, whose style is unchanged but was stretched.
         assert_frames_match_uncached(
             cx,
             vec![
-                frame(|_| div().debug_selector(|| "root".into()).into_any_element()),
+                frame(|_| {
+                    div()
+                        .id("reused")
+                        .debug_selector(|| "root".into())
+                        .into_any_element()
+                }),
                 frame(|_| {
                     div()
                         .size(px(100.))
-                        .child(div().debug_selector(|| "child".into()))
+                        .child(div().id("reused").debug_selector(|| "child".into()))
                         .into_any_element()
                 }),
             ],
@@ -1397,19 +1424,73 @@ mod tests {
                     div()
                         .p(px(10.))
                         .child(
-                            div()
-                                .p(px(7.))
-                                .child(div().size(px(5.)).debug_selector(|| "leaf".into())),
+                            div().p(px(7.)).child(
+                                div()
+                                    .id("reused")
+                                    .size(px(5.))
+                                    .debug_selector(|| "leaf".into()),
+                            ),
                         )
                         .into_any_element()
                 }),
                 frame(|_| {
                     div()
+                        .id("reused")
                         .size(px(50.))
                         .debug_selector(|| "root".into())
                         .into_any_element()
                 }),
             ],
+        );
+    }
+
+    /// Rows without IDs, each with a measured leaf, the first of which has an extra
+    /// child before or after its leaf when `extra` says so.
+    fn rows_with_extra_child(extra: Option<bool>, measurements: Rc<Vec<Rc<Cell<usize>>>>) -> Frame {
+        use crate::prelude::FluentBuilder as _;
+        frame(move |_| {
+            div()
+                .flex()
+                .flex_col()
+                .children(measurements.iter().enumerate().map(|(ix, counter)| {
+                    let leaf = MeasuredLeaf::with_counter(
+                        size(px(40. + ix as f32), px(10.)),
+                        counter.clone(),
+                    );
+                    let extra_child = || div().size(px(3.)).debug_selector(|| "extra".into());
+                    div()
+                        .flex()
+                        .debug_selector(move || format!("row-{ix}"))
+                        .when(ix == 0 && extra == Some(true), |row| {
+                            row.child(extra_child())
+                        })
+                        .child(leaf)
+                        .when(ix == 0 && extra == Some(false), |row| {
+                            row.child(extra_child())
+                        })
+                }))
+                .into_any_element()
+        })
+    }
+
+    #[crate::test]
+    fn element_appearing_keeps_the_layout_nodes_of_later_elements(cx: &mut TestAppContext) {
+        let measurements = row_counters(6);
+        let frames = [None, Some(false), None, Some(true), None, None, Some(true)]
+            .map(|extra| rows_with_extra_child(extra, measurements.clone()));
+        let measured = assert_frames_match_uncached_with(
+            cx,
+            frames.into(),
+            |_| measurements.iter().for_each(|counter| counter.set(0)),
+            |_| measured_rows(&measurements),
+        );
+        // Showing or hiding the first row's extra child changes no other row's nodes. An
+        // extra child after the leaf leaves the leaf's node alone too; one before it moves
+        // the leaf to another position, so its node is new and measures again.
+        assert_eq!(
+            measured,
+            [vec![], vec![], vec![], vec![0], vec![0], vec![], vec![0]],
+            "rows measured per frame"
         );
     }
 

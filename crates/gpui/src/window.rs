@@ -14,12 +14,12 @@ use crate::{
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
     GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, PathTilesCache, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
-    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
-    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LayoutPosition,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, PathTilesCache, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
+    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
     SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
     SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextAlign,
@@ -1161,6 +1161,9 @@ pub(crate) struct DeferredDraw {
     priority: usize,
     parent_node: DispatchNodeId,
     element_id_stack: ElementIdStack,
+    /// The position of the element that deferred the draw, below which the deferred
+    /// element is laid out.
+    layout_position: LayoutPosition,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
@@ -1700,6 +1703,9 @@ pub struct Window {
     pub(crate) element_id_stack: ElementIdStack,
     /// Mixed into the scope of layout requests by [`Self::with_layout_scope_salt`].
     layout_scope_salt: Option<u64>,
+    /// The position of the element being drawn, mixed into the scope of its layout
+    /// requests.
+    pub(crate) layout_position: LayoutPosition,
     pub(crate) text_style_stack: TextStyleStack,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
@@ -2911,6 +2917,7 @@ impl Window {
             root: None,
             element_id_stack: ElementIdStack::default(),
             layout_scope_salt: None,
+            layout_position: LayoutPosition::ROOT,
             text_style_stack: TextStyleStack::default(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
@@ -4666,6 +4673,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
         let request_layout_start = Instant::now();
+        self.layout_position = LayoutPosition::ROOT;
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
         #[cfg(feature = "profiler")]
@@ -4866,6 +4874,7 @@ impl Window {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
+                    self.layout_position = deferred_draw.layout_position;
                     self.text_style_stack.set(&deferred_draw.text_style_stack);
                     (
                         deferred_draw.element.take(),
@@ -4911,6 +4920,7 @@ impl Window {
             }
 
             self.element_id_stack.clear();
+            self.layout_position = LayoutPosition::ROOT;
             self.text_style_stack.clear();
             round_start = round_end;
         }
@@ -5015,6 +5025,7 @@ impl Window {
                     current_view: deferred_draw.current_view,
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
+                    layout_position: deferred_draw.layout_position,
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
@@ -5532,6 +5543,7 @@ impl Window {
             current_view: self.current_view(),
             parent_node,
             element_id_stack: self.element_id_stack.clone(),
+            layout_position: self.layout_position,
             text_style_stack: self.text_style_stack.iter().cloned().collect(),
             content_mask,
             rem_size: self.rem_size(),
@@ -6634,12 +6646,13 @@ impl Window {
     }
 
     /// The scope that layout nodes requested now are matched to retained nodes in.
-    fn layout_scope(&self) -> PathHash {
+    fn layout_scope(&self) -> (PathHash, u64) {
         let scope = self.element_id_stack.hash();
-        match self.layout_scope_salt {
+        let scope = match self.layout_scope_salt {
             Some(salt) => scope.extend(&ElementId::Integer(salt)),
             None => scope,
-        }
+        };
+        (scope, self.layout_position.path())
     }
 
     /// Runs `f` with `salt` mixed into the scope of the layout nodes it requests, without
@@ -6652,6 +6665,8 @@ impl Window {
     ) -> R {
         use std::hash::Hasher as _;
         let previous = self.layout_scope_salt;
+        // Each salted call starts over, so it doesn't depend on how many came before.
+        let previous_position = mem::replace(&mut self.layout_position, LayoutPosition::ROOT);
         self.layout_scope_salt = Some(match previous {
             Some(previous) => {
                 let mut hasher = gpui_util::collections::FxHasher::with_seed(previous as usize);
@@ -6662,6 +6677,7 @@ impl Window {
         });
         let result = f(self);
         self.layout_scope_salt = previous;
+        self.layout_position = previous_position;
         result
     }
 

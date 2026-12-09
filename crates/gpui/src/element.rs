@@ -250,6 +250,48 @@ impl PathHash {
     }
 }
 
+fn mix_layout_path(path: u64, value: u64) -> u64 {
+    (path.rotate_left(5) ^ value).wrapping_mul(0xf135_7aea_2e62_a9c5)
+}
+
+/// Where an element sits below its nearest ancestor with an ID: the hash of its own and
+/// its anonymous ancestors' indices among their siblings.
+///
+/// Retained layout nodes are matched to requests by element ID path, position and
+/// request order, so an element that appears or disappears only shifts the nodes of
+/// its later siblings, instead of those of every later element up to the next ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayoutPosition {
+    /// Zero at an element with an ID.
+    path: u64,
+    /// How many children were given positions below this one.
+    children: u32,
+}
+
+impl LayoutPosition {
+    /// The position of an element with an ID, and of the window's roots.
+    pub(crate) const ROOT: Self = Self {
+        path: 0,
+        children: 0,
+    };
+
+    /// The hash identifying this position among the others below the same ancestor
+    /// with an ID.
+    pub(crate) fn path(self) -> u64 {
+        self.path
+    }
+
+    /// The position of the next child below this one.
+    fn next_child(&mut self) -> Self {
+        let child = Self {
+            path: mix_layout_path(self.path, u64::from(self.children) + 1),
+            children: 0,
+        };
+        self.children += 1;
+        child
+    }
+}
+
 impl GlobalElementId {
     pub(crate) fn new(ids: &[ElementId]) -> Self {
         let hash = ids.iter().fold(PathHash::EMPTY, PathHash::extend);
@@ -374,10 +416,17 @@ impl<E: Element> Drawable<E> {
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::Start => {
+                let mut next_sibling = window.layout_position;
+                let position = next_sibling.next_child();
                 let global_id = self
                     .element
                     .id()
                     .map(|element_id| prepare_element_id(element_id, window));
+                window.layout_position = if global_id.is_some() {
+                    LayoutPosition::ROOT
+                } else {
+                    position
+                };
 
                 let inspector_id;
                 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -402,6 +451,7 @@ impl<E: Element> Drawable<E> {
                     cx,
                 );
 
+                window.layout_position = next_sibling;
                 if global_id.is_some() {
                     window.element_id_stack.pop();
                 }
@@ -433,6 +483,10 @@ impl<E: Element> Drawable<E> {
                 mut request_layout,
                 ..
             } => {
+                // Elements laid out while prepainting, such as views rendered then and list
+                // items, are told apart by their element IDs and request order alone.
+                let parent_position =
+                    mem::replace(&mut window.layout_position, LayoutPosition::ROOT);
                 if let Some(element_id) = self.element.id() {
                     window.element_id_stack.push(element_id);
                     debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
@@ -517,6 +571,7 @@ impl<E: Element> Drawable<E> {
                 if global_id.is_some() {
                     window.element_id_stack.pop();
                 }
+                window.layout_position = parent_position;
 
                 self.phase = ElementDrawPhase::Prepaint {
                     node_id,

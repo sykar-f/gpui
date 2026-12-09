@@ -71,6 +71,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: `svg` keeps its `Interactivity` in the element arena, with its style box from the per-thread pool, as `div` does.
 - gpui: `canvas` keeps its style refinement in a box from the per-thread style pool.
 - gpui: The window's text system finds the last two fonts it resolved without hashing them.
+- gpui: Layout nodes are matched to elements by their position below the nearest ancestor with an ID, not only by request order, so elements without an ID keep their layout when an element before them appears or disappears. Frames that change nothing pay a few tenths of a percent for the bookkeeping.
 
 ### Fixed
 
