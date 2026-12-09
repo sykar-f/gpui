@@ -15,17 +15,17 @@ use crate::{
     GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
     KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    MouseUpEvent, PaintedPath, Path, PathHash, PathTilesCache, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1525,6 +1525,7 @@ pub struct Window {
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
+    path_tiles_cache: PathTilesCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -2737,6 +2738,7 @@ impl Window {
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
+            path_tiles_cache: PathTilesCache::default(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -4285,6 +4287,7 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
+        self.path_tiles_cache.finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -5606,15 +5609,25 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask();
+        let content_mask = self.content_mask().scale(scale_factor);
+        let Some(tiles) = self.path_tiles_cache.bin_visible(
+            path.curves(),
+            path.even_odd(),
+            scale_factor,
+            content_mask.bounds,
+        ) else {
+            return;
+        };
         let opacity = self.element_opacity();
         let color: Background = color.into();
-        self.next_frame.scene.insert_primitive(PaintedPath::new(
-            path,
-            scale_factor,
-            content_mask,
-            color.opacity(opacity),
-        ));
+        self.next_frame
+            .scene
+            .insert_primitive(PaintedPath::from_tiles(
+                tiles,
+                path.even_odd(),
+                content_mask,
+                color.opacity(opacity),
+            ));
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -11408,6 +11421,41 @@ mod tests {
             cx.simulate_window_scale_factor_change(window.into(), scale);
             cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
+        }
+    }
+
+    /// Binned path tiles are kept for the paths painted in the last two
+    /// frames, however many paths were painted before.
+    #[crate::test]
+    fn path_tiles_are_kept_for_two_frames(cx: &mut TestAppContext) {
+        let frame = Rc::new(Cell::new(0));
+        let painted_frame = frame.clone();
+        let window = cx.add_window(move |_, _| {
+            PaintTestView(Rc::new(move |window: &mut Window| {
+                let triangle = |left: f32| {
+                    let mut builder = crate::PathBuilder::fill();
+                    builder.add_polygon(
+                        &[
+                            point(px(left), px(0.)),
+                            point(px(left + 20.), px(0.)),
+                            point(px(left), px(20.)),
+                        ],
+                        true,
+                    );
+                    builder.build().unwrap()
+                };
+                window.paint_path(triangle(0.), crate::black());
+                window.paint_path(triangle(10. * painted_frame.get() as f32), crate::black());
+            }))
+        });
+        for index in 1..6 {
+            frame.set(index);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.scene.paths.len(), 2);
+                assert_eq!(window.path_tiles_cache.len(), 2, "frame {index}");
+            })
+            .unwrap();
         }
     }
 

@@ -26,7 +26,13 @@
 //! and an interior.
 
 use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
-use std::cell::RefCell;
+use gpui_util::collections::{FxHashMap, FxHasher};
+use std::{
+    cell::RefCell,
+    hash::{Hash, Hasher},
+    rc::Rc,
+    sync::Arc,
+};
 
 /// A tile lists every curve within this distance of its bounds. Any other curve
 /// is more than half a pixel away from the tile, so it cannot contribute partial winding.
@@ -89,13 +95,217 @@ impl PathTiles {
 
     /// Drops the tiles that lie entirely outside `mask`.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
-        self.tiles.retain(|tile| {
-            tile.top_left.x < mask.right().0
-                && tile.top_left.y < mask.bottom().0
-                && tile.bottom_right.x > mask.origin.x.0
-                && tile.bottom_right.y > mask.origin.y.0
-        });
+        self.tiles.retain(|tile| tile_intersects(tile, mask));
     }
+
+    /// These tiles, without those that lie entirely outside `mask`, like
+    /// [`Self::retain_visible`]. Shares them when every tile is visible.
+    fn visible(self: &Rc<Self>, mask: Bounds<ScaledPixels>) -> Rc<Self> {
+        if self.tiles.iter().all(|tile| tile_intersects(tile, mask)) {
+            return self.clone();
+        }
+        Rc::new(Self {
+            bounds: self.bounds,
+            tiles: self
+                .tiles
+                .iter()
+                .filter(|tile| tile_intersects(tile, mask))
+                .copied()
+                .collect(),
+            curves: self.curves.clone(),
+        })
+    }
+}
+
+fn tile_intersects(tile: &PathTile, mask: Bounds<ScaledPixels>) -> bool {
+    tile.top_left.x < mask.right().0
+        && tile.top_left.y < mask.bottom().0
+        && tile.bottom_right.x > mask.origin.x.0
+        && tile.bottom_right.y > mask.origin.y.0
+}
+
+/// The tiles of the paths binned during the current and the previous frame,
+/// keyed by their curves, fill rule and scale. Tiles not used during a frame
+/// are dropped at the end of the next one.
+#[derive(Default)]
+pub(crate) struct PathTilesCache {
+    current_frame: FxHashMap<PathTilesKey, Rc<PathTiles>>,
+    previous_frame: FxHashMap<PathTilesKey, Rc<PathTiles>>,
+}
+
+impl PathTilesCache {
+    /// Bins the curves like [`bin_visible`], reusing the tiles of identical
+    /// curves binned at the same scale. Returns `None` for a path the scene
+    /// would clip away.
+    pub(crate) fn bin_visible(
+        &mut self,
+        curves: &Arc<[PathCurve]>,
+        even_odd: bool,
+        scale: f32,
+        mask: Bounds<ScaledPixels>,
+    ) -> Option<Rc<PathTiles>> {
+        // Binning nothing gives empty bounds, which the scene clips away.
+        if curves.is_empty() || hidden_bounds(curves, scale, mask).is_some() {
+            return None;
+        }
+        let key = PathTilesKey::new(curves, even_odd, scale);
+        let tiles = if let Some(tiles) = self.current_frame.get(&key) {
+            tiles.clone()
+        } else {
+            let tiles = self
+                .previous_frame
+                .remove(&key)
+                .unwrap_or_else(|| Rc::new(bin(curves, even_odd, scale)));
+            self.current_frame.insert(key, tiles.clone());
+            tiles
+        };
+        Some(tiles.visible(mask))
+    }
+
+    pub(crate) fn finish_frame(&mut self) {
+        std::mem::swap(&mut self.previous_frame, &mut self.current_frame);
+        self.current_frame.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.current_frame.len() + self.previous_frame.len()
+    }
+}
+
+/// Compares curves by their bits, so equal keys bin identically.
+struct PathTilesKey {
+    hash: u64,
+    curves: Arc<[PathCurve]>,
+    even_odd: bool,
+    scale: u32,
+}
+
+impl PathTilesKey {
+    fn new(curves: &Arc<[PathCurve]>, even_odd: bool, scale: f32) -> Self {
+        let mut hasher = FxHasher::default();
+        even_odd.hash(&mut hasher);
+        scale.to_bits().hash(&mut hasher);
+        hasher.write_usize(curves.len());
+        for curve in curves.iter() {
+            for bits in curve_bits(curve) {
+                hasher.write_u32(bits);
+            }
+        }
+        Self {
+            hash: hasher.finish(),
+            curves: curves.clone(),
+            even_odd,
+            scale: scale.to_bits(),
+        }
+    }
+}
+
+fn curve_bits(curve: &PathCurve) -> [u32; 10] {
+    let PathCurve {
+        p0,
+        p1,
+        a,
+        b,
+        sign,
+        pad,
+    } = *curve;
+    [
+        p0.x.to_bits(),
+        p0.y.to_bits(),
+        p1.x.to_bits(),
+        p1.y.to_bits(),
+        a.x.to_bits(),
+        a.y.to_bits(),
+        b.x.to_bits(),
+        b.y.to_bits(),
+        sign.to_bits(),
+        pad,
+    ]
+}
+
+impl Hash for PathTilesKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+impl PartialEq for PathTilesKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.even_odd == other.even_odd
+            && self.scale == other.scale
+            && (Arc::ptr_eq(&self.curves, &other.curves)
+                || (self.curves.len() == other.curves.len()
+                    && self
+                        .curves
+                        .iter()
+                        .zip(other.curves.iter())
+                        .all(|(a, b)| curve_bits(a) == curve_bits(b))))
+    }
+}
+
+impl Eq for PathTilesKey {}
+
+/// Bins the curves like [`bin`], keeping only the tiles that intersect `mask`.
+/// Skips binning a path that the scene would clip away whatever its tiles.
+pub(crate) fn bin_visible(
+    curves: &[PathCurve],
+    even_odd: bool,
+    scale: f32,
+    mask: Bounds<ScaledPixels>,
+) -> PathTiles {
+    if let Some(bounds) = hidden_bounds(curves, scale, mask) {
+        return PathTiles {
+            bounds,
+            ..PathTiles::default()
+        };
+    }
+    let mut tiles = bin(curves, even_odd, scale);
+    tiles.retain_visible(mask);
+    tiles
+}
+
+/// The bounds [`bin`] would give a path, if the path paints nothing within `mask`.
+///
+/// The scene clips a path's `painted_bounds` to its mask and drops it when nothing is left.
+/// Those are the binned bounds, dilated if any tile is visible, or empty bounds when binning
+/// fails. Both candidates are clipped exactly as the scene clips them, so this never hides a
+/// path the scene would keep.
+fn hidden_bounds(
+    curves: &[PathCurve],
+    scale: f32,
+    mask: Bounds<ScaledPixels>,
+) -> Option<Bounds<ScaledPixels>> {
+    if curves.is_empty() {
+        return None;
+    }
+    let mut min = point(f32::INFINITY, f32::INFINITY);
+    let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for curve in curves {
+        extend_bounds(&mut min, &mut max, &curve.scaled(scale));
+    }
+    let bounds = device_bounds(min, max);
+    let hidden = bounds.intersect(&mask).is_empty()
+        && bounds
+            .dilate(ScaledPixels(MARGIN))
+            .intersect(&mask)
+            .is_empty();
+    hidden.then_some(bounds)
+}
+
+/// Grows `min` and `max` to cover a monotone curve, whose extents are those of its endpoints.
+#[inline(always)]
+fn extend_bounds(min: &mut Point<f32>, max: &mut Point<f32>, curve: &PathCurve) {
+    min.x = min.x.fast_min(curve.min_x());
+    max.x = max.x.fast_max(curve.max_x());
+    min.y = min.y.fast_min(curve.p0.y);
+    max.y = max.y.fast_max(curve.p1.y);
+}
+
+fn device_bounds(min: Point<f32>, max: Point<f32>) -> Bounds<ScaledPixels> {
+    let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
+    Bounds::from_corners(device(min), device(max))
 }
 
 pub(crate) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
@@ -112,9 +322,8 @@ pub(crate) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
         binner.find_spans(&grid);
         binner.fill_cells();
         let (tiles, curves) = binner.merge_cells(&grid, even_odd);
-        let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
         PathTiles {
-            bounds: Bounds::from_corners(device(min), device(max)),
+            bounds: device_bounds(min, max),
             tiles,
             curves,
         }
@@ -225,11 +434,7 @@ impl Binner {
         self.input.clear();
         self.input.extend(curves.iter().map(|curve| {
             let curve = curve.scaled(scale);
-            // The extents of a monotone curve can be computed from its endpoints.
-            min.x = min.x.fast_min(curve.min_x());
-            max.x = max.x.fast_max(curve.max_x());
-            min.y = min.y.fast_min(curve.p0.y);
-            max.y = max.y.fast_max(curve.p1.y);
+            extend_bounds(&mut min, &mut max, &curve);
             length += curve.max_x() - curve.min_x() + curve.p1.y - curve.p0.y;
             curve
         }));
@@ -709,6 +914,7 @@ mod tests {
         ContentMask, Outline, PaintedPath, Path, PathBuilder, Pixels, Scene, black, px, size,
     };
     use gpui_util::collections::FxHashMap;
+    use std::rc::Rc;
 
     /// A rectangle spanning many cells is four edge strips, four corners and
     /// one interior, however many cells it covers.
@@ -830,6 +1036,172 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Painting skips binning paths that can't be visible. The scene must keep
+    /// exactly the paths, with exactly the tiles, it kept when every path was
+    /// binned, including paths within a margin of their mask and empty masks.
+    #[test]
+    fn hidden_paths_paint_like_binned_paths() {
+        let mut stroke = PathBuilder::stroke(px(1.5));
+        stroke.move_to(point(px(0.3), px(0.7)));
+        stroke.curve_to(point(px(30.3), px(20.1)), point(px(25.), px(-4.)));
+        let shapes = [square(0., 0., 20., 10.), stroke.build().unwrap()];
+        let masks = [
+            Bounds::new(point(px(40.25), px(30.5)), size(px(60.), px(45.75))),
+            Bounds::new(point(px(40.25), px(30.5)), size(px(0.), px(45.75))),
+            Bounds::new(point(px(40.25), px(30.5)), size(px(60.), px(0.))),
+        ];
+        let gaps = [
+            -1000., -3., -1., -0.75, -0.51, -0.5, -0.25, 0., 0.25, 0.5, 0.51, 0.75, 1., 3., 20.,
+        ];
+        let (mut hidden, mut kept) = (0, 0);
+        for scale in [1., 1.25, 2.] {
+            for shape in &shapes {
+                let bounds = shape.bin(1.).bounds();
+                let size = point(bounds.size.width.0, bounds.size.height.0);
+                for mask in masks {
+                    let device_mask = mask.scale(scale);
+                    // Place the path beyond each side of the mask, `gap` away from it.
+                    let mut offsets = Vec::new();
+                    for gap in gaps {
+                        let (left, top) = (mask.origin.x.0, mask.origin.y.0);
+                        let (right, bottom) = (mask.right().0, mask.bottom().0);
+                        let middle_y = top + 10.;
+                        offsets.push(point(left - size.x - gap, middle_y));
+                        offsets.push(point(right + gap, middle_y));
+                        offsets.push(point(left + 5., top - size.y - gap));
+                        offsets.push(point(left + 5., bottom + gap));
+                    }
+                    for offset in offsets {
+                        let path =
+                            translated(shape, offset - point(bounds.origin.x.0, bounds.origin.y.0));
+                        let content_mask = ContentMask { bounds: mask };
+                        let painted =
+                            PaintedPath::new(path.clone(), scale, content_mask, black().into());
+                        let mut tiles = path.bin(scale);
+                        tiles.retain_visible(device_mask);
+                        let binned = PaintedPath::from_tiles(
+                            Rc::new(tiles),
+                            path.even_odd(),
+                            content_mask.scale(scale),
+                            black().into(),
+                        );
+                        let mut scenes = [painted.clone(), binned].map(|path| {
+                            let mut scene = Scene::default();
+                            scene.insert_primitive(path);
+                            scene.finish();
+                            format!("{:?}", scene.paths)
+                        });
+                        let [painted_scene, binned_scene] = &mut scenes;
+                        assert_eq!(painted_scene, binned_scene, "{offset:?} {mask:?} {scale}");
+                        if binned_scene != "[]" {
+                            kept += 1;
+                        } else if painted.tile_count() == 0 {
+                            hidden += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hidden > 100 && kept > 100, "{hidden} hidden, {kept} kept");
+    }
+
+    /// Tiles reused from the cache, for the same path or an identical one,
+    /// under the same mask or another, paint exactly like freshly binned ones.
+    #[test]
+    fn cached_tiles_paint_like_fresh_tiles() {
+        let build = || {
+            let mut stroke = PathBuilder::stroke(px(2.));
+            stroke.move_to(point(px(10.3), px(20.7)));
+            stroke.cubic_bezier_to(
+                point(px(300.), px(250.)),
+                point(px(100.), px(50.)),
+                point(px(400.), px(300.)),
+            );
+            stroke.build().unwrap()
+        };
+        let (path, identical) = (build(), build());
+        assert!(!Arc::ptr_eq(path.curves(), identical.curves()));
+        let whole = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(400.)));
+        let part = Bounds::new(point(px(150.), px(100.)), size(px(60.), px(50.)));
+        let scale = 1.5;
+        let mut cache = PathTilesCache::default();
+        let paint = |cache: &mut PathTilesCache, path: &Path, mask: Bounds<Pixels>| {
+            let content_mask = ContentMask { bounds: mask }.scale(scale);
+            let cached = cache
+                .bin_visible(path.curves(), path.even_odd(), scale, content_mask.bounds)
+                .unwrap();
+            let cached =
+                PaintedPath::from_tiles(cached, path.even_odd(), content_mask, black().into());
+            let fresh = PaintedPath::new(
+                path.clone(),
+                scale,
+                ContentMask { bounds: mask },
+                black().into(),
+            );
+            assert_eq!(format!("{cached:?}"), format!("{fresh:?}"));
+            cached.tile_count()
+        };
+        let all_tiles = paint(&mut cache, &path, whole);
+        for frame in 0..3 {
+            assert_eq!(paint(&mut cache, &path, whole), all_tiles, "frame {frame}");
+            assert_eq!(
+                paint(&mut cache, &identical, whole),
+                all_tiles,
+                "frame {frame}"
+            );
+            let part_tiles = paint(&mut cache, &identical, part);
+            assert!(0 < part_tiles && part_tiles < all_tiles, "frame {frame}");
+            cache.finish_frame();
+        }
+        assert_eq!(cache.len(), 1);
+
+        // Another scale or fill rule bins anew.
+        let mask = ContentMask { bounds: whole }.scale(2.);
+        cache.bin_visible(path.curves(), false, 2., mask.bounds);
+        cache.bin_visible(path.curves(), true, 2., mask.bounds);
+        assert_eq!(cache.len(), 3);
+    }
+
+    /// The cache holds the tiles painted in the last two frames, however many
+    /// different paths were painted before.
+    #[test]
+    fn path_tiles_cache_holds_two_frames() {
+        let mask = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(400.))).scale(2.);
+        let mut cache = PathTilesCache::default();
+        for frame in 0..10 {
+            for index in 0..5 {
+                let left = (frame * 5 + index) as f32;
+                let path = square(left, 10., left + 30., 40.);
+                cache.bin_visible(path.curves(), path.even_odd(), 2., mask);
+            }
+            assert!(cache.len() <= 10, "frame {frame}: {}", cache.len());
+            cache.finish_frame();
+        }
+        cache.finish_frame();
+        cache.finish_frame();
+        assert_eq!(cache.len(), 0);
+    }
+
+    fn translated(path: &Path, offset: Point<f32>) -> Path {
+        let curves = path
+            .curves()
+            .iter()
+            .map(|curve| PathCurve {
+                p0: curve.p0 + offset,
+                p1: curve.p1 + offset,
+                a: curve.a,
+                b: curve.b,
+                ..*curve
+            })
+            .collect();
+        let fill_rule = if path.even_odd() {
+            crate::FillRule::EvenOdd
+        } else {
+            crate::FillRule::NonZero
+        };
+        Path::from_curves(curves, fill_rule)
     }
 
     fn square(left: f32, top: f32, right: f32, bottom: f32) -> Path {

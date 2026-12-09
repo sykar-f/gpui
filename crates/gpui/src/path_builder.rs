@@ -8,7 +8,7 @@ use lyon_path::{ArcFlags, Event, Polygon};
 pub use lyon_path::math::Transform;
 pub use lyon_path::{FillRule, LineCap, LineJoin};
 
-use crate::{PathCurve, PathTiles, Pixels, Point, point, px};
+use crate::{Bounds, PathCurve, PathTiles, Pixels, Point, ScaledPixels, point, px};
 use std::sync::Arc;
 
 /// Style of the PathBuilder
@@ -402,10 +402,21 @@ impl Path {
         self.even_odd
     }
 
+    pub(crate) fn curves(&self) -> &Arc<[PathCurve]> {
+        &self.curves
+    }
+
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
+    #[cfg(test)]
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
         crate::path_winding::bin(&self.curves, self.even_odd, scale)
+    }
+
+    /// Bin the curves like [`Path::bin`], keeping only the tiles that
+    /// intersect `mask`, which is in device pixels.
+    pub(crate) fn bin_visible(&self, scale: f32, mask: Bounds<ScaledPixels>) -> PathTiles {
+        crate::path_winding::bin_visible(&self.curves, self.even_odd, scale, mask)
     }
 }
 

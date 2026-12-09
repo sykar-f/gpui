@@ -1440,19 +1440,28 @@ impl PaintedPath {
         color: Background,
     ) -> Self {
         let content_mask = content_mask.scale(scale_factor);
-        let mut tiles = path.bin(scale_factor);
-        tiles.retain_visible(content_mask.bounds);
+        let tiles = path.bin_visible(scale_factor, content_mask.bounds);
+        Self::from_tiles(Rc::new(tiles), path.even_odd(), content_mask, color)
+    }
+
+    /// Paints tiles binned for `content_mask`, which is in device pixels.
+    pub(crate) fn from_tiles(
+        tiles: Rc<PathTiles>,
+        even_odd: bool,
+        content_mask: ContentMask<ScaledPixels>,
+        color: Background,
+    ) -> Self {
         let paint = PathPaint {
             bounds: tiles.bounds(),
             content_mask,
             color,
-            even_odd: path.even_odd().into(),
+            even_odd: even_odd.into(),
             pad: 0,
         };
         Self {
             order: 0,
             bounds: tiles.painted_bounds(),
-            tiles: Rc::new(tiles),
+            tiles,
             paint,
         }
     }
