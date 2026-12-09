@@ -50,6 +50,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Replaying a cached view copies its text a layer at a time instead of a glyph at a time, so frames that reuse views cost less CPU.
 - gpui: Vector paths outside the content mask are no longer binned, and the tiles of binned paths are reused for two frames.
 - gpui: Items of `uniform_list` and `list` keep their layout nodes while the list scrolls instead of being laid out again.
+- gpui_platform_apple: Lines of printable ASCII are laid out from text runs already shaped at the same font and size instead of being shaped by CoreText again. The cache holds up to about 1.3 MB.
 
 ### Fixed
 
