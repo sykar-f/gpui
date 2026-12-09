@@ -614,25 +614,21 @@ impl PageTree {
         if self.root_max_key <= best.key || !self.root_bounds.intersects(query) {
             return;
         }
-        search_stack.clear();
-        match root.page_index() {
+        let mut page_index = match root.page_index() {
             PageIndex::Leaf(page_index) => {
                 self.leaf_pages[page_index].scan(tier, page_index, query, best);
+                return;
             }
-            PageIndex::Internal(page_index) => {
-                search_stack.push((page_index, self.root_max_key));
-            }
-        }
+            PageIndex::Internal(page_index) => page_index,
+        };
 
-        while let Some((page_index, max_key)) = search_stack.pop() {
-            if max_key <= best.key {
-                continue;
-            }
+        // Visits internal pages depth first, starting with the root, which
+        // isn't pushed. Every page visited has a max key above the best key
+        // found so far.
+        search_stack.clear();
+        'search: loop {
             let page = &self.internal_pages[page_index];
             let mut mask = page.intersection_mask(query);
-            if mask == 0 {
-                continue;
-            }
             if page.children[0].is_leaf_page() {
                 while mask != 0 {
                     let slot = highest_slot(mask);
@@ -642,6 +638,9 @@ impl PageTree {
                     }
                     let leaf_index = page.children[slot].index();
                     self.leaf_pages[leaf_index].scan(tier, leaf_index, query, best);
+                }
+                if best.key == global_max_key {
+                    break;
                 }
             } else {
                 // Pushing in ascending key order pops the highest key first.
@@ -653,8 +652,14 @@ impl PageTree {
                     }
                 }
             }
-            if best.key == global_max_key {
-                break;
+            loop {
+                let Some((next_page_index, max_key)) = search_stack.pop() else {
+                    break 'search;
+                };
+                if max_key > best.key {
+                    page_index = next_page_index;
+                    break;
+                }
             }
         }
         search_stack.clear();

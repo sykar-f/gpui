@@ -56,6 +56,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Painting a line of text reads the scale factor, opacity, content mask, text rendering mode and glyph dilation once per line instead of once per glyph.
 - gpui: A frame's primitives are put in draw order by counting their draw orders instead of comparing them, when the orders are small next to the number of primitives.
 - gpui: A scene keeps its recorded paint operations as plain data: clearing them no longer visits each one, and a cached view's text layers are replayed with one copy.
+- gpui: The bounds tree that assigns draw orders scans a leaf without branches, splits pages by sorting indices instead of entries, and searches each tier from its root page directly.
 
 ### Fixed
 
