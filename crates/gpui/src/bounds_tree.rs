@@ -299,14 +299,6 @@ impl BoundsLanes {
             && self.min_y[slot] <= inner.min_y
             && inner.max_y <= self.max_y[slot]
     }
-
-    #[inline(always)]
-    fn is_contained_by(&self, slot: usize, outer: &NodeBounds) -> bool {
-        outer.min_x <= self.min_x[slot]
-            && self.max_x[slot] <= outer.max_x
-            && outer.min_y <= self.min_y[slot]
-            && self.max_y[slot] <= outer.max_y
-    }
 }
 
 /// An entry being moved into a page.
@@ -360,8 +352,13 @@ impl<Child: Copy + Default> Page<Child> {
     /// Bits of the slots that `query` intersects, excluding unused slots.
     #[inline(always)]
     fn intersection_mask(&self, query: &NodeBounds) -> u8 {
-        let used_slots = ((1u16 << self.len) - 1) as u8;
-        self.lanes.intersection_mask(query) & used_slots
+        self.lanes.intersection_mask(query) & self.used_slots()
+    }
+
+    /// A bit per used slot.
+    #[inline(always)]
+    fn used_slots(&self) -> u8 {
+        ((1u16 << self.len) - 1) as u8
     }
 
     fn entry(&self, slot: usize) -> Entry<Child> {
@@ -470,8 +467,20 @@ impl LeafPage {
     /// Best effort: other pages aren't checked and only the first match is
     /// replaced, so redundant bounds can remain.
     fn subsumed_slot(&self, bounds: &NodeBounds, key: Key) -> Option<usize> {
-        (0..self.len())
-            .find(|&slot| self.keys[slot] <= key && self.lanes.is_contained_by(slot, bounds))
+        let lanes = &self.lanes;
+        let mut mask = 0u8;
+        // Non-short-circuiting `&` keeps this loop branch-free so it can be
+        // vectorized across all lanes, like `intersection_mask`.
+        for slot in 0..PAGE_CAPACITY {
+            let hit = (self.keys[slot] <= key)
+                & (bounds.min_x <= lanes.min_x[slot])
+                & (lanes.max_x[slot] <= bounds.max_x)
+                & (bounds.min_y <= lanes.min_y[slot])
+                & (lanes.max_y[slot] <= bounds.max_y);
+            mask |= (hit as u8) << slot;
+        }
+        let mask = mask & self.used_slots();
+        (mask != 0).then(|| mask.trailing_zeros() as usize)
     }
 
     #[inline(always)]
@@ -1571,6 +1580,102 @@ mod tests {
                 &mut BoundsTree::default(),
                 &items,
                 &format!("scaled pixels edge values {mode:?}"),
+            );
+        }
+    }
+
+    /// Coordinates that collide often, including the values where encoding,
+    /// ordering and the heuristics' arithmetic are delicate.
+    fn random_node_bounds(rng: &mut impl Rng) -> NodeBounds {
+        const VALUES: [f32; 14] = [
+            -20.0,
+            -1.5,
+            -0.0,
+            0.0,
+            1.0,
+            2.5,
+            10.0,
+            10.0,
+            40.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::NAN,
+            -f32::NAN,
+        ];
+        let mut value = || {
+            if rng.random_ratio(1, 4) {
+                VALUES[rng.random_range(0..VALUES.len())]
+            } else {
+                rng.random_range(0..12) as f32 * 2.5 - 5.0
+            }
+        };
+        let (min_x, min_y) = (value(), value());
+        let (max_x, max_y) = (value(), value());
+        NodeBounds {
+            min_x: encode_scaled_pixels(ScaledPixels(min_x)),
+            min_y: encode_scaled_pixels(ScaledPixels(min_y)),
+            max_x: encode_scaled_pixels(ScaledPixels(max_x)),
+            max_y: encode_scaled_pixels(ScaledPixels(max_y)),
+        }
+    }
+
+    fn random_key(rng: &mut impl Rng) -> Key {
+        Key::new(rng.random_range(1..4), ALL_KINDS[rng.random_range(0..3)])
+    }
+
+    /// A page of `len` random entries in key order, over unused slots that hold
+    /// stale entries.
+    fn random_page<Child: Copy + Default>(
+        rng: &mut impl Rng,
+        len: usize,
+        child: impl Fn(usize) -> Child,
+    ) -> Page<Child> {
+        let mut page = Page::new();
+        for slot in 0..PAGE_CAPACITY {
+            page.push(Entry {
+                bounds: random_node_bounds(rng),
+                key: random_key(rng),
+                child: child(slot),
+            });
+        }
+        page.len = 0;
+        for slot in 0..len {
+            page.push(Entry {
+                bounds: random_node_bounds(rng),
+                key: random_key(rng),
+                child: child(PAGE_CAPACITY + slot),
+            });
+        }
+        page
+    }
+
+    /// The first stored bounds that the new bounds with its key makes
+    /// redundant, found one slot at a time.
+    fn subsumed_slot_reference(page: &LeafPage, bounds: &NodeBounds, key: Key) -> Option<usize> {
+        (0..page.len())
+            .find(|&slot| page.keys[slot] <= key && covers(bounds, &page.lanes.get(slot)))
+    }
+
+    #[test]
+    fn test_subsumed_slot_matches_reference() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(21);
+        for _ in 0..20_000 {
+            let len = rng.random_range(1..=PAGE_CAPACITY);
+            let page = random_page(&mut rng, len, |_| ());
+            let bounds = if rng.random_ratio(1, 2) {
+                // Often contains a stored bounds, the case the scan looks for.
+                page.lanes
+                    .get(rng.random_range(0..len))
+                    .union(&random_node_bounds(&mut rng))
+            } else {
+                random_node_bounds(&mut rng)
+            };
+            let key = random_key(&mut rng);
+            assert_eq!(
+                page.subsumed_slot(&bounds, key),
+                subsumed_slot_reference(&page, &bounds, key),
+                "{page:?} {bounds:?} {key:?}"
             );
         }
     }
