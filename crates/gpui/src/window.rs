@@ -4947,6 +4947,29 @@ impl Window {
         }
     }
 
+    /// Like [`Self::with_text_style`], but takes the style by reference and clones it
+    /// straight onto the stack, then drops it there, sparing two moves of it.
+    pub(crate) fn with_text_style_ref<F, R>(
+        &mut self,
+        style: Option<&TextStyleRefinement>,
+        f: F,
+    ) -> R
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        if let Some(style) = style {
+            let depth = self.text_style_stack.len();
+            self.text_style_stack
+                .extend_from_slice(std::slice::from_ref(style));
+            let result = f(self);
+            self.text_style_stack.truncate(depth);
+            result
+        } else {
+            f(self)
+        }
+    }
+
     /// Updates the cursor style at the platform level. This method should only be called
     /// during the paint phase of element drawing.
     pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
@@ -5380,6 +5403,9 @@ impl Window {
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
+        if shadows.is_empty() {
+            return;
+        }
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
@@ -5420,6 +5446,9 @@ impl Window {
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
+        if shadows.is_empty() {
+            return;
+        }
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
@@ -6144,6 +6173,17 @@ impl Window {
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
+        self.request_layout_by_ref(&style, children, cx)
+    }
+
+    /// Like [`Self::request_layout`], but borrows the style, which spares copying it.
+    #[must_use]
+    pub(crate) fn request_layout_by_ref(
+        &mut self,
+        style: &Style,
+        children: impl IntoIterator<Item = LayoutId>,
+        cx: &mut App,
+    ) -> LayoutId {
         self.invalidator.debug_assert_prepaint();
 
         cx.layout_id_buffer.clear();
@@ -6154,7 +6194,7 @@ impl Window {
         let scope = self.layout_scope();
         self.layout_engine.as_mut().unwrap().request_layout(
             scope,
-            &style,
+            style,
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,

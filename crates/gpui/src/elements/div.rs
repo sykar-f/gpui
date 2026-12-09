@@ -35,7 +35,8 @@ use std::{
     cmp::Ordering,
     fmt::Debug,
     marker::PhantomData,
-    mem,
+    mem::{self, ManuallyDrop},
+    ptr,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -1860,17 +1861,23 @@ pub fn div() -> Div {
 /// nearly all of them, use the element arena so they don't each cost a heap allocation;
 /// the arena outlives every element built during the frame.
 enum InteractivityBox {
-    Arena(crate::ArenaBox<Interactivity>),
+    Arena(crate::ArenaBox<ArenaInteractivity>),
     Heap(Box<Interactivity>),
 }
 
 impl InteractivityBox {
     /// Builds the `Interactivity` in place, since moving one in would copy over a kilobyte.
+    /// That relies on `Interactivity::with_base_style` being inlined into the arena's writer.
     #[inline]
     fn new() -> Self {
         if crate::window::draw_in_progress() {
+            let base_style = pooled_style_refinement();
             Self::Arena(crate::window::with_element_arena(|arena| {
-                arena.alloc(Interactivity::default)
+                arena.alloc(|| {
+                    ArenaInteractivity(ManuallyDrop::new(Interactivity::with_base_style(
+                        base_style,
+                    )))
+                })
             }))
         } else {
             Self::Heap(Box::default())
@@ -1884,7 +1891,7 @@ impl std::ops::Deref for InteractivityBox {
     #[inline]
     fn deref(&self) -> &Interactivity {
         match self {
-            Self::Arena(interactivity) => interactivity,
+            Self::Arena(interactivity) => &interactivity.0,
             Self::Heap(interactivity) => interactivity,
         }
     }
@@ -1894,10 +1901,133 @@ impl std::ops::DerefMut for InteractivityBox {
     #[inline]
     fn deref_mut(&mut self) -> &mut Interactivity {
         match self {
-            Self::Arena(interactivity) => interactivity,
+            Self::Arena(interactivity) => &mut interactivity.0,
             Self::Heap(interactivity) => interactivity,
         }
     }
+}
+
+/// An [`Interactivity`] in the element arena. Dropping it returns its `base_style` box to
+/// a per-thread pool, so the divs of the next frame reuse it instead of allocating.
+struct ArenaInteractivity(ManuallyDrop<Interactivity>);
+
+impl Drop for ArenaInteractivity {
+    fn drop(&mut self) {
+        macro_rules! drop_fields_and_recycle_base_style {
+            ($($(#[$attr:meta])* $field:ident,)*) => {{
+                // Lists every field, without `..`, so that a field added to `Interactivity`
+                // fails to compile here until it is added below.
+                let Interactivity {
+                    base_style,
+                    $($(#[$attr])* $field,)*
+                } = &mut *self.0;
+                // SAFETY: `self.0` is not used after this. `base_style` is moved out once
+                // and every other field is dropped once.
+                let base_style = unsafe { ptr::read(base_style) };
+                $(
+                    $(#[$attr])*
+                    // SAFETY: See above.
+                    unsafe { ptr::drop_in_place($field) };
+                )*
+                recycle_style_refinement(base_style);
+            }};
+        }
+
+        drop_fields_and_recycle_base_style!(
+            element_id,
+            active,
+            hovered,
+            tooltip_id,
+            content_size,
+            key_context,
+            focusable,
+            tracked_focus_handle,
+            tracked_scroll_handle,
+            scroll_anchor,
+            scroll_offset,
+            ongoing_scroll,
+            group,
+            focus_style,
+            in_focus_style,
+            focus_visible_style,
+            hover_style,
+            group_hover_style,
+            active_style,
+            group_active_style,
+            drag_over_styles,
+            group_drag_over_styles,
+            mouse_down_listeners,
+            mouse_up_listeners,
+            mouse_pressure_listeners,
+            mouse_move_listeners,
+            mouse_exit_listeners,
+            file_drop_exit_listeners,
+            scroll_listeners,
+            pinch_listeners,
+            back_gesture_listeners,
+            key_down_listeners,
+            key_up_listeners,
+            modifiers_changed_listeners,
+            action_listeners,
+            drop_listeners,
+            can_drop_predicate,
+            click_listeners,
+            aux_click_listeners,
+            drag_listener,
+            hover_listener,
+            hover_listener_mode,
+            tooltip_builder,
+            tooltip_show_delay,
+            window_control,
+            hitbox_behavior,
+            tab_index,
+            tab_group,
+            tab_stop,
+            a11y_action_listeners,
+            a11y_synthetic_children,
+            report_active_descendant_focus,
+            override_role,
+            aria,
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            source_location,
+            #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+            debug_selector,
+        );
+    }
+}
+
+/// The most `StyleRefinement` boxes a thread keeps for reuse, 640 bytes each.
+const STYLE_REFINEMENT_POOL_LIMIT: usize = 8192;
+
+thread_local! {
+    #[allow(clippy::vec_box)] // The pool exists to hand out the boxes themselves.
+    static STYLE_REFINEMENT_POOL: RefCell<Vec<Box<StyleRefinement>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Takes a box holding `StyleRefinement::default()` from the pool, or allocates one.
+#[inline]
+fn pooled_style_refinement() -> Box<StyleRefinement> {
+    STYLE_REFINEMENT_POOL
+        .try_with(|pool| pool.try_borrow_mut().ok()?.pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Resets `style` to the default and keeps it for [`pooled_style_refinement`], unless the
+/// pool is full.
+fn recycle_style_refinement(mut style: Box<StyleRefinement>) {
+    STYLE_REFINEMENT_POOL
+        .try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut()
+                && pool.len() < STYLE_REFINEMENT_POOL_LIMIT
+            {
+                *style = StyleRefinement::default();
+                pool.push(style);
+            }
+        })
+        .ok();
 }
 
 /// A [`Div`] element, the all-in-one element for building complex UIs in GPUI
@@ -2040,19 +2170,19 @@ impl Element for Div {
             .map(|provider| provider.provide(window, cx));
 
         let layout_id = window.with_image_cache(image_cache, |window| {
-            self.interactivity.request_layout(
+            self.interactivity.request_layout_by_ref(
                 global_id,
                 inspector_id,
                 window,
                 cx,
                 |style, window, cx| {
-                    window.with_text_style(style.text_style().cloned(), |window| {
+                    window.with_text_style_ref(style.text_style(), |window| {
                         child_layout_ids = self
                             .children
                             .iter_mut()
                             .map(|child| child.request_layout(window, cx))
                             .collect::<SmallVec<_>>();
-                        window.request_layout(style, child_layout_ids.iter().copied(), cx)
+                        window.request_layout_by_ref(style, child_layout_ids.iter().copied(), cx)
                     })
                 },
             )
@@ -2218,7 +2348,6 @@ pub(crate) struct AriaProperties {
 
 /// The interactivity struct. Powers all of the general-purpose
 /// interactivity in the `Div` element.
-#[derive(Default)]
 pub struct Interactivity {
     /// The element ID of the element. In id is required to support a stateful subset of the interactivity such as on_click.
     pub element_id: Option<ElementId>,
@@ -2294,15 +2423,137 @@ pub struct Interactivity {
     pub(crate) debug_selector: Option<String>,
 }
 
+impl Default for Interactivity {
+    // Inlined so that callers building it in place, such as the element arena, don't
+    // build it on the stack first and copy it over.
+    #[inline(always)]
+    fn default() -> Self {
+        Self::with_base_style(Box::default())
+    }
+}
+
 impl Interactivity {
+    #[inline(always)]
+    fn with_base_style(base_style: Box<StyleRefinement>) -> Self {
+        Self {
+            element_id: Default::default(),
+            active: Default::default(),
+            hovered: Default::default(),
+            tooltip_id: Default::default(),
+            content_size: Default::default(),
+            key_context: Default::default(),
+            focusable: Default::default(),
+            tracked_focus_handle: Default::default(),
+            tracked_scroll_handle: Default::default(),
+            scroll_anchor: Default::default(),
+            scroll_offset: Default::default(),
+            ongoing_scroll: Default::default(),
+            group: Default::default(),
+            base_style,
+            focus_style: Default::default(),
+            in_focus_style: Default::default(),
+            focus_visible_style: Default::default(),
+            hover_style: Default::default(),
+            group_hover_style: Default::default(),
+            active_style: Default::default(),
+            group_active_style: Default::default(),
+            drag_over_styles: Default::default(),
+            group_drag_over_styles: Default::default(),
+            mouse_down_listeners: Default::default(),
+            mouse_up_listeners: Default::default(),
+            mouse_pressure_listeners: Default::default(),
+            mouse_move_listeners: Default::default(),
+            mouse_exit_listeners: Default::default(),
+            file_drop_exit_listeners: Default::default(),
+            scroll_listeners: Default::default(),
+            pinch_listeners: Default::default(),
+            back_gesture_listeners: Default::default(),
+            key_down_listeners: Default::default(),
+            key_up_listeners: Default::default(),
+            modifiers_changed_listeners: Default::default(),
+            action_listeners: Default::default(),
+            drop_listeners: Default::default(),
+            can_drop_predicate: Default::default(),
+            click_listeners: Default::default(),
+            aux_click_listeners: Default::default(),
+            drag_listener: Default::default(),
+            hover_listener: Default::default(),
+            hover_listener_mode: Default::default(),
+            tooltip_builder: Default::default(),
+            tooltip_show_delay: Default::default(),
+            window_control: Default::default(),
+            hitbox_behavior: Default::default(),
+            tab_index: Default::default(),
+            tab_group: Default::default(),
+            tab_stop: Default::default(),
+            a11y_action_listeners: Default::default(),
+            a11y_synthetic_children: Default::default(),
+            report_active_descendant_focus: Default::default(),
+            override_role: Default::default(),
+            aria: Default::default(),
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            source_location: Default::default(),
+            #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+            debug_selector: Default::default(),
+        }
+    }
+
     /// Layout this element according to this interactivity state's configured styles
     pub fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(Style, &mut Window, &mut App) -> LayoutId,
+    ) -> LayoutId {
+        self.request_layout_with_state(
+            global_id,
+            inspector_id,
+            window,
+            cx,
+            |this, element_state, window, cx| {
+                let style = this.compute_style_internal(None, element_state, window, cx);
+                f(style, window, cx)
+            },
+        )
+    }
+
+    /// Like [`Self::request_layout`], but lends `f` the style instead of moving it, which
+    /// spares copying it.
+    pub(crate) fn request_layout_by_ref(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&Style, &mut Window, &mut App) -> LayoutId,
+    ) -> LayoutId {
+        self.request_layout_with_state(
+            global_id,
+            inspector_id,
+            window,
+            cx,
+            |this, element_state, window, cx| {
+                let mut style = Style::default();
+                this.refine_style(&mut style, None, element_state, window, cx);
+                f(&style, window, cx)
+            },
+        )
+    }
+
+    fn request_layout_with_state(
         &mut self,
         global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
-        f: impl FnOnce(Style, &mut Window, &mut App) -> LayoutId,
+        f: impl FnOnce(
+            &mut Self,
+            Option<&mut InteractiveElementState>,
+            &mut Window,
+            &mut App,
+        ) -> LayoutId,
     ) -> LayoutId {
         #[cfg(any(feature = "inspector", debug_assertions))]
         window.with_inspector_state(
@@ -2381,8 +2632,7 @@ impl Interactivity {
                     );
                 }
 
-                let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
-                let layout_id = f(style, window, cx);
+                let layout_id = f(self, element_state.as_mut(), window, cx);
                 (layout_id, element_state)
             },
         )
@@ -2446,7 +2696,8 @@ impl Interactivity {
             |element_state, window| {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
-                let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
+                let mut style = Style::default();
+                self.refine_style(&mut style, None, element_state.as_mut(), window, cx);
 
                 if let Some(element_state) = element_state.as_mut() {
                     if let Some(clicked_state) = element_state.clicked_state.as_ref() {
@@ -2473,7 +2724,7 @@ impl Interactivity {
                     }
                 }
 
-                window.with_text_style(style.text_style().cloned(), |window| {
+                window.with_text_style_ref(style.text_style(), |window| {
                     window.with_content_mask(
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
@@ -2635,7 +2886,8 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let mut style = Style::default();
+                self.refine_style(&mut style, hitbox, element_state.as_mut(), window, cx);
 
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -2657,7 +2909,7 @@ impl Interactivity {
 
                 window.with_element_opacity(style.opacity, |window| {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
-                        window.with_text_style(style.text_style().cloned(), |window| {
+                        window.with_text_style_ref(style.text_style(), |window| {
                             window.with_content_mask(
                                 style.overflow_mask(bounds, window.rem_size()),
                                 |window| {
@@ -3396,6 +3648,17 @@ impl Interactivity {
     }
 
     fn paint_keyboard_listeners(&mut self, window: &mut Window, _cx: &mut App) {
+        // Most elements have nothing to register, and the dispatch tree is only touched below
+        // when they do.
+        if self.key_context.is_none()
+            && self.key_down_listeners.is_empty()
+            && self.key_up_listeners.is_empty()
+            && self.modifiers_changed_listeners.is_empty()
+            && self.action_listeners.is_empty()
+        {
+            return;
+        }
+
         let key_down_listeners = mem::take(&mut self.key_down_listeners);
         let key_up_listeners = mem::take(&mut self.key_up_listeners);
         let modifiers_changed_listeners = mem::take(&mut self.modifiers_changed_listeners);
@@ -3535,6 +3798,21 @@ impl Interactivity {
         cx: &mut App,
     ) -> Style {
         let mut style = Style::default();
+        self.refine_style(&mut style, hitbox, element_state, window, cx);
+        style
+    }
+
+    /// Applies the base style and the styles for the element's current state to `style`,
+    /// which callers pass in as `Style::default()`. Writing into the caller's `Style`
+    /// rather than returning one spares copying it.
+    fn refine_style(
+        &self,
+        style: &mut Style,
+        hitbox: Option<&Hitbox>,
+        element_state: Option<&mut InteractiveElementState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         style.refine(&self.base_style);
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
@@ -3647,8 +3925,6 @@ impl Interactivity {
                 style.refine(active_style)
             }
         }
-
-        style
     }
 
     pub(crate) fn write_a11y_info(&self, node: &mut accesskit::Node) {
@@ -6015,5 +6291,157 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[test]
+    fn arena_interactivity_drops_its_fields_and_recycles_its_base_style() {
+        let mut arena = crate::Arena::new(64 * 1024);
+        let witness = Rc::new(());
+        let mut base_style = pooled_style_refinement();
+        base_style.size.width = Some(px(77.).into());
+        let base_style_ptr: *const StyleRefinement = &*base_style;
+
+        let mut interactivity = arena.alloc(|| {
+            ArenaInteractivity(ManuallyDrop::new(Interactivity::with_base_style(
+                base_style,
+            )))
+        });
+        let captured = witness.clone();
+        interactivity
+            .0
+            .click_listeners
+            .push(Rc::new(move |_, _, _| {
+                let _ = &captured;
+            }));
+        let captured = witness.clone();
+        interactivity.0.hover_listener = Some(Box::new(move |_, _, _| {
+            let _ = &captured;
+        }));
+        interactivity.0.group = Some("group".into());
+        drop(interactivity);
+        assert_eq!(Rc::strong_count(&witness), 3);
+
+        arena.clear();
+        assert_eq!(Rc::strong_count(&witness), 1);
+
+        let reused = pooled_style_refinement();
+        assert_eq!(&*reused as *const StyleRefinement, base_style_ptr);
+        assert_eq!(*reused, StyleRefinement::default());
+    }
+
+    struct MarginToggleView {
+        with_margin: Rc<Cell<bool>>,
+    }
+
+    impl Render for MarginToggleView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let margin = if self.with_margin.get() {
+                px(7.)
+            } else {
+                px(0.)
+            };
+            let outer = div();
+            let outer = if self.with_margin.get() {
+                outer.ml(margin)
+            } else {
+                outer
+            };
+            let inner = div().debug_selector(|| "inner".into()).h(px(10.));
+            let inner = if self.with_margin.get() {
+                inner.ml(margin)
+            } else {
+                inner
+            };
+            outer.child(inner)
+        }
+    }
+
+    #[gpui::test]
+    fn styles_of_dropped_divs_do_not_leak_into_the_next_frame(cx: &mut TestAppContext) {
+        let with_margin = Rc::new(Cell::new(true));
+        let window = cx.add_window({
+            let with_margin = with_margin.clone();
+            move |_, _| MarginToggleView { with_margin }
+        });
+        let window = AnyWindowHandle::from(window);
+        let draw_and_get_inner_x = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.rendered_frame.debug_bounds["inner"].origin.x
+            })
+            .unwrap()
+        };
+
+        assert_eq!(draw_and_get_inner_x(cx), px(14.));
+        with_margin.set(false);
+        cx.update_window(window, |_, window, _| window.refresh())
+            .unwrap();
+        assert_eq!(draw_and_get_inner_x(cx), px(0.));
+    }
+
+    #[derive(Default)]
+    struct SeenTextColors {
+        prepaint: Vec<crate::Hsla>,
+        paint: Vec<crate::Hsla>,
+    }
+
+    struct NestedTextStyleView {
+        seen: Rc<RefCell<SeenTextColors>>,
+    }
+
+    impl NestedTextStyleView {
+        fn probe(&self) -> impl IntoElement + use<> {
+            let seen_in_prepaint = self.seen.clone();
+            let seen_in_paint = self.seen.clone();
+            canvas(
+                move |_, window, _| {
+                    let color = window.text_style().color;
+                    seen_in_prepaint.borrow_mut().prepaint.push(color);
+                },
+                move |_, _, window, _| {
+                    let color = window.text_style().color;
+                    seen_in_paint.borrow_mut().paint.push(color);
+                },
+            )
+        }
+    }
+
+    impl Render for NestedTextStyleView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .text_color(crate::red())
+                .child(
+                    div()
+                        .debug_selector(|| "tall-text".into())
+                        .line_height(px(50.))
+                        .text_color(crate::blue())
+                        .child("x")
+                        .child(self.probe()),
+                )
+                .child(self.probe())
+        }
+    }
+
+    #[gpui::test]
+    fn div_text_styles_reach_children_in_every_phase(cx: &mut TestAppContext) {
+        let seen = Rc::new(RefCell::new(SeenTextColors::default()));
+        let window = cx.add_window({
+            let seen = seen.clone();
+            move |_, _| NestedTextStyleView { seen }
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            *seen.borrow_mut() = SeenTextColors::default();
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                window.rendered_frame.debug_bounds["tall-text"].size.height,
+                px(50.)
+            );
+            assert!(window.text_style_stack.is_empty());
+        })
+        .unwrap();
+
+        let seen = seen.borrow();
+        assert_eq!(seen.prepaint, [crate::blue(), crate::red()]);
+        assert_eq!(seen.paint, [crate::blue(), crate::red()]);
     }
 }
