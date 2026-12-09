@@ -18,6 +18,12 @@ use std::{
     sync::{self, Arc},
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Lets GPUI's own tests paint subpixel glyphs in test windows.
+    pub(crate) static SUBPIXEL_RENDERING_SUPPORTED: Cell<bool> = const { Cell::new(false) };
+}
+
 pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
     pub(crate) bounds: Bounds<Pixels>,
@@ -535,7 +541,14 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        false
+        #[cfg(test)]
+        {
+            SUBPIXEL_RENDERING_SUPPORTED.get()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     fn set_title(&mut self, title: &str) {

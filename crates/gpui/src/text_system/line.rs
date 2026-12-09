@@ -569,6 +569,10 @@ fn paint_line(
         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
         let text_system = window.text_system().clone();
+        // Underline handlers get the window, so whatever the context reads is read again after
+        // each of them.
+        let mut glyph_context = window.glyph_paint_context();
+        let mut content_mask = window.content_mask().bounds;
         let mut glyph_origin = point(
             aligned_origin_x(
                 origin,
@@ -610,6 +614,8 @@ fn paint_line(
                             underline_style,
                             window,
                         );
+                        glyph_context = window.glyph_paint_context();
+                        content_mask = window.content_mask().bounds;
                         if glyph.index < run_end {
                             underline_origin.x = origin.x;
                             underline_origin.y += line_height;
@@ -726,6 +732,8 @@ fn paint_line(
                         &underline_style,
                         window,
                     );
+                    glyph_context = window.glyph_paint_context();
+                    content_mask = window.content_mask().bounds;
                 }
 
                 if let Some((mut strikethrough_origin, strikethrough_style)) =
@@ -746,18 +754,24 @@ fn paint_line(
                     size: max_glyph_size,
                 };
 
-                let content_mask = window.content_mask();
-                if max_glyph_bounds.intersects(&content_mask.bounds) {
+                #[cfg(test)]
+                if tests::FRESH_GLYPH_CONTEXT.get() {
+                    glyph_context = window.glyph_paint_context();
+                    content_mask = window.content_mask().bounds;
+                }
+                if max_glyph_bounds.intersects(&content_mask) {
                     let vertical_offset = point(px(0.0), glyph.position.y);
                     if glyph.is_emoji {
-                        window.paint_emoji(
+                        window.paint_emoji_in(
+                            &glyph_context,
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
                         )?;
                     } else {
-                        window.paint_glyph(
+                        window.paint_glyph_in(
+                            &mut glyph_context,
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
@@ -1072,6 +1086,9 @@ mod tests {
     thread_local! {
         /// Makes `line_outside_content_mask` keep every line, to compare against.
         pub(super) static CULLING_DISABLED: Cell<bool> = const { Cell::new(false) };
+        /// Makes `paint_line` read the glyph context again for every glyph, as
+        /// `Window::paint_glyph` does, to compare against.
+        pub(super) static FRESH_GLYPH_CONTEXT: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The primitives a paint left in the scene, and how many layers it opened.
@@ -1288,6 +1305,250 @@ mod tests {
             });
             assert_eq!((strokes, layers), (2, 1));
         });
+        cx.quit();
+    }
+
+    /// Rasterizes glyphs into sprites whose bounds tell apart every parameter `paint_line`
+    /// shares between glyphs: the font's rendering mode, the color's dilation and the scale.
+    struct GlyphParamsTextSystem;
+
+    impl crate::PlatformTextSystem for GlyphParamsTextSystem {
+        fn add_fonts(&self, _fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, _descriptor: &crate::Font) -> Result<FontId> {
+            Ok(FontId(0))
+        }
+        fn font_metrics(&self, font_id: FontId) -> crate::FontMetrics {
+            crate::NoopTextSystem.font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            crate::NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<crate::Size<f32>> {
+            crate::NoopTextSystem.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            crate::NoopTextSystem.glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> Result<Bounds<crate::DevicePixels>> {
+            use crate::DevicePixels;
+            if params.glyph_id == GlyphId(0) {
+                return Ok(Bounds::default());
+            }
+            Ok(Bounds {
+                origin: point(
+                    DevicePixels(
+                        params.font_id.0 as i32 * 100
+                            + params.dilation as i32 * 10
+                            + params.subpixel_variant.x as i32,
+                    ),
+                    DevicePixels(
+                        params.subpixel_rendering as i32 * 10 + params.is_emoji as i32 * 20
+                            - params.subpixel_variant.y as i32,
+                    ),
+                ),
+                size: size(
+                    DevicePixels((params.font_size.0 * params.scale_factor) as i32),
+                    DevicePixels(params.glyph_id.0 as i32),
+                ),
+            })
+        }
+        fn rasterize_glyph(
+            &self,
+            _params: &RenderGlyphParams,
+            raster_bounds: Bounds<crate::DevicePixels>,
+        ) -> Result<(crate::Size<crate::DevicePixels>, Vec<u8>)> {
+            Ok((
+                raster_bounds.size,
+                vec![0xff; (raster_bounds.size.width.0 * raster_bounds.size.height.0) as usize],
+            ))
+        }
+        fn layout_line(
+            &self,
+            text: &str,
+            font_size: Pixels,
+            runs: &[crate::FontRun],
+        ) -> LineLayout {
+            crate::NoopTextSystem.layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            _font_size: Pixels,
+        ) -> crate::TextRenderingMode {
+            if font_id.0.is_multiple_of(2) {
+                crate::TextRenderingMode::Subpixel
+            } else {
+                crate::TextRenderingMode::Grayscale
+            }
+        }
+        fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
+            (color.l * 4.).round() as u8
+        }
+    }
+
+    #[test]
+    fn test_line_glyphs_paint_as_glyph_by_glyph() {
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(GlyphParamsTextSystem),
+        );
+        // Fonts 0 and 2 render subpixel glyphs where the window supports them, font 1 doesn't.
+        // A font comes back after another and a color after another one, glyph 0 rasterizes
+        // to nothing, and emoji are painted in color.
+        let glyph = |id: u32, index: usize, x: f32, y: f32, is_emoji: bool| ShapedGlyph {
+            id: GlyphId(id),
+            position: point(px(x), px(y)),
+            index,
+            is_emoji,
+        };
+        let runs = vec![
+            ShapedRun {
+                font_id: FontId(0),
+                glyphs: [
+                    glyph(5, 0, 0., 0., false),
+                    glyph(6, 1, 7.3, 0., false),
+                    glyph(0, 2, 14.6, 0., false),
+                    glyph(7, 3, 21.9, -1.5, false),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ShapedRun {
+                font_id: FontId(1),
+                glyphs: [
+                    glyph(8, 4, 29.2, 0., false),
+                    glyph(9, 5, 36.5, 0., true),
+                    glyph(8, 9, 50.1, 0.25, false),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ShapedRun {
+                font_id: FontId(2),
+                glyphs: [glyph(5, 10, 57.4, 0., false), glyph(6, 11, 64.7, 0., false)]
+                    .into_iter()
+                    .collect(),
+            },
+            ShapedRun {
+                font_id: FontId(0),
+                glyphs: [glyph(5, 12, 72.0, 0., false), glyph(9, 13, 79.3, 0., true)]
+                    .into_iter()
+                    .collect(),
+            },
+        ];
+        let layout = Arc::new(LineLayout {
+            font_size: px(15.),
+            width: px(86.6),
+            ascent: px(12.),
+            descent: px(4.),
+            runs,
+            len: 14,
+        });
+        let colors = [
+            black(),
+            hsla(0., 1., 0.9, 1.),
+            hsla(0.6, 1., 0.5, 0.7),
+            black(),
+            hsla(0., 1., 0.9, 1.),
+        ];
+        let decorations = colors
+            .iter()
+            .enumerate()
+            .map(|(ix, &color)| DecorationRun {
+                len: [2, 3, 1, 5, 3][ix],
+                color,
+                background_color: None,
+                underline: (ix == 1).then_some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: false,
+                }),
+                strikethrough: None,
+            })
+            .collect::<Vec<_>>();
+        let line = ShapedLine {
+            layout: layout.clone(),
+            text: SharedString::new("abcdefghijklmn"),
+            decoration_runs: SmallVec::from_vec(decorations.clone()),
+        };
+        let wrapped = WrappedLine {
+            layout: Arc::new(WrappedLineLayout {
+                unwrapped_layout: layout,
+                wrap_boundaries: SmallVec::from_vec(vec![
+                    WrapBoundary {
+                        run_ix: 1,
+                        glyph_ix: 1,
+                    },
+                    WrapBoundary {
+                        run_ix: 3,
+                        glyph_ix: 0,
+                    },
+                ]),
+                wrap_width: Some(px(40.)),
+            }),
+            text: line.text.clone(),
+            decoration_runs: decorations,
+        };
+
+        for subpixel_supported in [false, true] {
+            crate::platform::SUBPIXEL_RENDERING_SUPPORTED.set(subpixel_supported);
+            let line = line.clone();
+            let wrapped = WrappedLine {
+                layout: wrapped.layout.clone(),
+                text: wrapped.text.clone(),
+                decoration_runs: wrapped.decoration_runs.clone(),
+            };
+            test_underline_handler_at_scales(&mut cx, move |window, cx| {
+                // Clips the first glyph and the second row's.
+                let mask = Bounds {
+                    origin: point(px(4.), px(0.)),
+                    size: size(px(500.), px(500.)),
+                };
+                for origin in [point(px(0.), px(20.)), point(px(3.37), px(21.61))] {
+                    for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+                        let mut paint = |window: &mut Window| {
+                            line.paint(origin, px(18.), align, Some(px(120.)), window, cx)
+                                .unwrap();
+                            line.paint_with_underline_handler(
+                                origin,
+                                px(18.),
+                                align,
+                                None,
+                                window,
+                                cx,
+                                |_, origin, width, style, window| {
+                                    window.paint_underline(origin, width, style)
+                                },
+                            )
+                            .unwrap();
+                            wrapped
+                                .paint(origin, px(18.), align, None, window, cx)
+                                .unwrap();
+                        };
+                        FRESH_GLYPH_CONTEXT.set(true);
+                        let (expected, _) = painted_primitives(window, false, mask, &mut paint);
+                        FRESH_GLYPH_CONTEXT.set(false);
+                        let (actual, _) = painted_primitives(window, false, mask, &mut paint);
+                        assert_eq!(actual, expected);
+
+                        let scene = &window.next_frame.scene;
+                        assert!(!scene.polychrome_sprites.is_empty());
+                        assert!(!scene.monochrome_sprites.is_empty());
+                        assert_eq!(scene.subpixel_sprites.is_empty(), !subpixel_supported);
+                    }
+                }
+            });
+        }
+        crate::platform::SUBPIXEL_RENDERING_SUPPORTED.set(false);
         cx.quit();
     }
 

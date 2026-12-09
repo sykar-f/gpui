@@ -53,6 +53,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_apple: Lines of printable ASCII are laid out from text runs already shaped at the same font and size instead of being shaped by CoreText again. The cache holds up to about 1.3 MB.
 - gpui: Text lines outside the content mask are skipped instead of being walked glyph by glyph, and text that did not change no longer allocates every frame.
 - gpui: A `div` no longer allocates its style every frame. Each thread keeps up to 8192 style boxes, about 5.2 MB, for reuse.
+- gpui: Painting a line of text reads the scale factor, opacity, content mask, text rendering mode and glyph dilation once per line instead of once per glyph.
 
 ### Fixed
 

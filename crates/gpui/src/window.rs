@@ -1453,6 +1453,18 @@ struct CachedGlyph {
     tile: Option<AtlasTile>,
 }
 
+/// What painting a glyph reads from the window, the font and the color rather than from the
+/// glyph itself; see [`Window::glyph_paint_context`]. The font's rendering mode and the
+/// color's dilation are remembered for the last font and color asked for, since a line's
+/// glyphs mostly share them.
+pub(crate) struct GlyphPaintContext {
+    scale_factor: f32,
+    element_opacity: f32,
+    content_mask: ContentMask<ScaledPixels>,
+    subpixel_rendering: Option<(FontId, Pixels, bool)>,
+    dilation: Option<(Hsla, u8)>,
+}
+
 /// Foreground-only cache for glyph raster bounds and atlas tiles.
 ///
 /// Every entry in the cache is valid; the window clears it on scale-factor
@@ -5732,10 +5744,38 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
+        let mut context = self.glyph_paint_context();
+        self.paint_glyph_in(&mut context, origin, font_id, glyph_id, font_size, color)
+    }
+
+    /// What painting a glyph reads from the window rather than from the glyph, for a caller
+    /// that paints many glyphs to compute once. It stays valid while the content mask, the
+    /// element opacity and the text rendering mode stay the same.
+    pub(crate) fn glyph_paint_context(&self) -> GlyphPaintContext {
+        self.invalidator.debug_assert_paint();
+        GlyphPaintContext {
+            scale_factor: self.scale_factor(),
+            element_opacity: self.element_opacity(),
+            content_mask: self.snapped_content_mask(),
+            subpixel_rendering: None,
+            dilation: None,
+        }
+    }
+
+    /// [`Self::paint_glyph`], with what doesn't depend on the glyph taken from `context`.
+    pub(crate) fn paint_glyph_in(
+        &mut self,
+        context: &mut GlyphPaintContext,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let element_opacity = self.element_opacity();
-        let scale_factor = self.scale_factor();
+        let element_opacity = context.element_opacity;
+        let scale_factor = context.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
 
         let quantized_origin = Point::new(
@@ -5749,8 +5789,26 @@ impl Window {
             (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
-        let dilation = self.text_system().glyph_dilation_for_color(color);
+        let subpixel_rendering = match context.subpixel_rendering {
+            Some((cached_font_id, cached_font_size, subpixel_rendering))
+                if cached_font_id == font_id && cached_font_size == font_size =>
+            {
+                subpixel_rendering
+            }
+            _ => {
+                let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+                context.subpixel_rendering = Some((font_id, font_size, subpixel_rendering));
+                subpixel_rendering
+            }
+        };
+        let dilation = match context.dilation {
+            Some((cached_color, dilation)) if cached_color == color => dilation,
+            _ => {
+                let dilation = self.text_system().glyph_dilation_for_color(color);
+                context.dilation = Some((color, dilation));
+                dilation
+            }
+        };
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -5770,7 +5828,7 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
+            let content_mask = context.content_mask;
 
             if subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
@@ -5833,9 +5891,22 @@ impl Window {
         glyph_id: GlyphId,
         font_size: Pixels,
     ) -> Result<()> {
+        let context = self.glyph_paint_context();
+        self.paint_emoji_in(&context, origin, font_id, glyph_id, font_size)
+    }
+
+    /// [`Self::paint_emoji`], with what doesn't depend on the glyph taken from `context`.
+    pub(crate) fn paint_emoji_in(
+        &mut self,
+        context: &GlyphPaintContext,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
+        let scale_factor = context.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
         let params = RenderGlyphParams {
@@ -5857,8 +5928,8 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
-            let opacity = self.element_opacity();
+            let content_mask = context.content_mask;
+            let opacity = context.element_opacity;
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 order: 0,
