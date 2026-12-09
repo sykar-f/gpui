@@ -232,6 +232,68 @@ fn scenarios() -> Vec<Scenario> {
         .collect()
 }
 
+/// With `GPUI_BENCH_SCENE_DIGEST=N`, prints one hash of everything the first `N` frames of
+/// a benchmark sent to the renderer, so that two revisions can be checked to draw the same
+/// thing in every frame, not only to draw it faster. Call it first in each step, with the
+/// step's number from 1: it hashes the frame the previous step left.
+fn digest_scene(benchmark: impl fmt::Display, step: usize, window: &Window) {
+    use std::{
+        cell::{Cell, RefCell},
+        hash::Hasher as _,
+    };
+    thread_local! {
+        static LIMIT: usize = std::env::var("GPUI_BENCH_SCENE_DIGEST")
+            .ok()
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(0);
+        static DIGEST: Cell<u64> = const { Cell::new(0) };
+        static PRINTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    let limit = LIMIT.with(|limit| *limit);
+    if step > limit {
+        return;
+    }
+    let scene = window.rendered_scene();
+    let mut hasher = std::hash::DefaultHasher::new();
+    // Every call of a benchmark's routine starts over from a fresh window.
+    hasher.write_u64(if step == 1 { 0 } else { DIGEST.get() });
+    let mut write = |primitive: String| hasher.write(primitive.as_bytes());
+    for shadow in &scene.shadows {
+        write(format!("{shadow:?}"));
+    }
+    for quad in &scene.quads {
+        write(format!("{quad:?}"));
+    }
+    for path in &scene.paths {
+        write(format!("{path:?}"));
+    }
+    for underline in &scene.underlines {
+        write(format!("{underline:?}"));
+    }
+    for sprite in &scene.monochrome_sprites {
+        write(format!("{sprite:?}"));
+    }
+    for sprite in &scene.subpixel_sprites {
+        write(format!("{sprite:?}"));
+    }
+    for sprite in &scene.polychrome_sprites {
+        write(format!("{sprite:?}"));
+    }
+    DIGEST.set(hasher.finish());
+    if step == limit {
+        let benchmark = benchmark.to_string();
+        PRINTED.with_borrow_mut(|printed| {
+            if !printed.contains(&benchmark) {
+                eprintln!(
+                    "scene digest {benchmark}: {:016x} over {limit} frames",
+                    DIGEST.get()
+                );
+                printed.push(benchmark);
+            }
+        });
+    }
+}
+
 #[gpui::bench(inputs = scenarios(), input_name = "frame", group = "DashboardTable", fps = 144)]
 fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
     let scenario = *scenario;
@@ -266,11 +328,13 @@ fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
     match scenario {
         Scenario::Refresh(_) => cx.bench_renderer(table.clone(), |_, window, cx| {
             step += 1;
+            digest_scene(scenario, step, window);
             window.refresh();
             cx.notify();
         }),
         Scenario::Hover(_) => cx.bench_renderer(table.clone(), |_, window, cx| {
             step += 1;
+            digest_scene(scenario, step, window);
             let row = 2 + step % 2;
             window.dispatch_event(
                 PlatformInput::MouseMove(MouseMoveEvent {
@@ -283,6 +347,7 @@ fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
         }),
         Scenario::Scroll(_) => cx.bench_renderer(table.clone(), |_, window, cx| {
             step += 1;
+            digest_scene(scenario, step, window);
             let direction = if (step / 4).is_multiple_of(2) {
                 -1.
             } else {

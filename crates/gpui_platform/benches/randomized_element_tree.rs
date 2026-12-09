@@ -227,7 +227,10 @@ fn measure_prepared<State>(
 
     let mut summary = SeedTotals::default();
     let mut previous_iteration: Option<(Instant, Option<bench_metrics::AllocationStats>)> = None;
+    let mut step = 0;
     cx.bench_renderer(tree, |tree, window, cx| {
+        step += 1;
+        digest_scene(format_args!("{group}/{}", input.family), step, window);
         // From one iteration's start to the next is one whole iteration, the frame
         // included, as Criterion times it; the reads add well under a microsecond.
         let now = Instant::now();
@@ -245,6 +248,68 @@ fn measure_prepared<State>(
     });
     window.update(|window, _| report_scene_stats(group, input.family, window));
     record_for_summary(group, input, summary);
+}
+
+/// With `GPUI_BENCH_SCENE_DIGEST=N`, prints one hash of everything the first `N` frames of
+/// a benchmark sent to the renderer, so that two revisions can be checked to draw the same
+/// thing in every frame, not only to draw it faster. Call it first in each step, with the
+/// step's number from 1: it hashes the frame the previous step left.
+fn digest_scene(benchmark: impl fmt::Display, step: usize, window: &Window) {
+    use std::{
+        cell::{Cell, RefCell},
+        hash::Hasher as _,
+    };
+    thread_local! {
+        static LIMIT: usize = std::env::var("GPUI_BENCH_SCENE_DIGEST")
+            .ok()
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(0);
+        static DIGEST: Cell<u64> = const { Cell::new(0) };
+        static PRINTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    let limit = LIMIT.with(|limit| *limit);
+    if step > limit {
+        return;
+    }
+    let scene = window.rendered_scene();
+    let mut hasher = std::hash::DefaultHasher::new();
+    // Every call of a benchmark's routine starts over from a fresh window.
+    hasher.write_u64(if step == 1 { 0 } else { DIGEST.get() });
+    let mut write = |primitive: String| hasher.write(primitive.as_bytes());
+    for shadow in &scene.shadows {
+        write(format!("{shadow:?}"));
+    }
+    for quad in &scene.quads {
+        write(format!("{quad:?}"));
+    }
+    for path in &scene.paths {
+        write(format!("{path:?}"));
+    }
+    for underline in &scene.underlines {
+        write(format!("{underline:?}"));
+    }
+    for sprite in &scene.monochrome_sprites {
+        write(format!("{sprite:?}"));
+    }
+    for sprite in &scene.subpixel_sprites {
+        write(format!("{sprite:?}"));
+    }
+    for sprite in &scene.polychrome_sprites {
+        write(format!("{sprite:?}"));
+    }
+    DIGEST.set(hasher.finish());
+    if step == limit {
+        let benchmark = benchmark.to_string();
+        PRINTED.with_borrow_mut(|printed| {
+            if !printed.contains(&benchmark) {
+                eprintln!(
+                    "scene digest {benchmark}: {:016x} over {limit} frames",
+                    DIGEST.get()
+                );
+                printed.push(benchmark);
+            }
+        });
+    }
 }
 
 fn report_scene_stats(group: &str, input: &str, window: &Window) {
@@ -1398,6 +1463,7 @@ fn layout_churn(workload: &Churn, cx: &mut BenchAppContext) {
 enum ScrollWorkload {
     Text,
     Virtual,
+    List,
     Nested,
 }
 
@@ -1406,6 +1472,7 @@ impl fmt::Display for ScrollWorkload {
         formatter.write_str(match self {
             Self::Text => "editor-like-text",
             Self::Virtual => "uniform-list",
+            Self::List => "list",
             Self::Nested => "pane-with-static-siblings",
         })
     }
@@ -1415,6 +1482,7 @@ struct ScrollPane {
     workload: ScrollWorkload,
     handle: gpui::ScrollHandle,
     list_handle: gpui::UniformListScrollHandle,
+    list_state: gpui::ListState,
     distance: f32,
     direction: f32,
 }
@@ -1429,8 +1497,12 @@ impl ScrollPane {
             self.direction = 1.0;
         }
         self.distance += self.direction * 12.0;
-        self.handle
-            .set_offset(gpui::point(gpui::px(0.0), gpui::px(-self.distance)));
+        if self.workload == ScrollWorkload::List {
+            self.list_state.scroll_by(gpui::px(self.direction * 12.0));
+        } else {
+            self.handle
+                .set_offset(gpui::point(gpui::px(0.0), gpui::px(-self.distance)));
+        }
         cx.notify();
     }
 
@@ -1478,6 +1550,15 @@ impl Render for ScrollPane {
                     )
                     .size_full()
                     .track_scroll(&self.list_handle),
+                )
+                .into_any_element()
+        } else if self.workload == ScrollWorkload::List {
+            container
+                .child(
+                    gpui::list(self.list_state.clone(), |index, _, _| {
+                        Self::row(index).into_any_element()
+                    })
+                    .size_full(),
                 )
                 .into_any_element()
         } else {
@@ -1556,6 +1637,7 @@ fn scroll_workloads() -> Vec<ScrollWorkload> {
         vec![
             ScrollWorkload::Text,
             ScrollWorkload::Virtual,
+            ScrollWorkload::List,
             ScrollWorkload::Nested,
         ]
     } else {
@@ -1564,7 +1646,8 @@ fn scroll_workloads() -> Vec<ScrollWorkload> {
 }
 
 /// Warm pixel scrolling, including the same owner notification as a wheel handler.
-/// The text case deliberately materializes lines; the list case is viewport-bounded.
+/// The text case deliberately materializes lines; the list cases are viewport-bounded,
+/// `list` measuring its items as they come into view.
 #[gpui::bench(inputs = scroll_workloads(), input_name = "workload", group = "Scroll", fps = 360)]
 fn scroll(workload: &ScrollWorkload, cx: &mut BenchAppContext) {
     let mut window = cx.add_empty_window();
@@ -1576,10 +1659,15 @@ fn scroll(workload: &ScrollWorkload, cx: &mut BenchAppContext) {
             } else {
                 gpui::ScrollHandle::new()
             };
+            let list_state = gpui::ListState::new(5000, gpui::ListAlignment::Top, gpui::px(200.0));
+            if *workload == ScrollWorkload::List {
+                list_state.scroll_by(gpui::px(600.0));
+            }
             ScrollPane {
                 workload: *workload,
                 handle,
                 list_handle,
+                list_state,
                 distance: 600.0,
                 direction: 1.0,
             }
@@ -1597,7 +1685,12 @@ fn scroll(workload: &ScrollWorkload, cx: &mut BenchAppContext) {
         window.update(|_, cx| pane.update(cx, |pane, cx| pane.advance(cx)));
         cx.run_until_idle();
     }
-    cx.bench_renderer(pane, |pane, _, cx| pane.advance(cx));
+    let mut step = 0;
+    cx.bench_renderer(pane, |pane, window, cx| {
+        step += 1;
+        digest_scene(format_args!("Scroll/{workload}"), step, window);
+        pane.advance(cx)
+    });
     window.update(|window, _| window.remove_window());
 }
 

@@ -1718,6 +1718,68 @@ fn hover_position(step: usize) -> gpui::Point<gpui::Pixels> {
     }
 }
 
+/// With `GPUI_BENCH_SCENE_DIGEST=N`, prints one hash of everything the first `N` frames of
+/// a benchmark sent to the renderer, so that two revisions can be checked to draw the same
+/// thing in every frame, not only to draw it faster. Call it first in each step, with the
+/// step's number from 1: it hashes the frame the previous step left.
+fn digest_scene(benchmark: impl fmt::Display, step: usize, window: &Window) {
+    use std::{
+        cell::{Cell, RefCell},
+        hash::Hasher as _,
+    };
+    thread_local! {
+        static LIMIT: usize = std::env::var("GPUI_BENCH_SCENE_DIGEST")
+            .ok()
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(0);
+        static DIGEST: Cell<u64> = const { Cell::new(0) };
+        static PRINTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    let limit = LIMIT.with(|limit| *limit);
+    if step > limit {
+        return;
+    }
+    let scene = window.rendered_scene();
+    let mut hasher = std::hash::DefaultHasher::new();
+    // Every call of a benchmark's routine starts over from a fresh window.
+    hasher.write_u64(if step == 1 { 0 } else { DIGEST.get() });
+    let mut write = |primitive: String| hasher.write(primitive.as_bytes());
+    for shadow in &scene.shadows {
+        write(format!("{shadow:?}"));
+    }
+    for quad in &scene.quads {
+        write(format!("{quad:?}"));
+    }
+    for path in &scene.paths {
+        write(format!("{path:?}"));
+    }
+    for underline in &scene.underlines {
+        write(format!("{underline:?}"));
+    }
+    for sprite in &scene.monochrome_sprites {
+        write(format!("{sprite:?}"));
+    }
+    for sprite in &scene.subpixel_sprites {
+        write(format!("{sprite:?}"));
+    }
+    for sprite in &scene.polychrome_sprites {
+        write(format!("{sprite:?}"));
+    }
+    DIGEST.set(hasher.finish());
+    if step == limit {
+        let benchmark = benchmark.to_string();
+        PRINTED.with_borrow_mut(|printed| {
+            if !printed.contains(&benchmark) {
+                eprintln!(
+                    "scene digest {benchmark}: {:016x} over {limit} frames",
+                    DIGEST.get()
+                );
+                printed.push(benchmark);
+            }
+        });
+    }
+}
+
 #[gpui::bench(inputs = scenarios(), input_name = "frame", group = "RealisticUi", fps = 120)]
 fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     LazyLock::force(&ICONS);
@@ -1791,16 +1853,19 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     match scenario {
         Scenario::FullRefresh => cx.bench_renderer(workspace.clone(), |_, window, cx| {
             step += 1;
+            digest_scene(scenario, step, window);
             window.refresh();
             cx.notify();
         }),
-        Scenario::CursorBlink => cx.bench_renderer(editor.clone(), |editor, _, cx| {
+        Scenario::CursorBlink => cx.bench_renderer(editor.clone(), |editor, window, cx| {
             step += 1;
+            digest_scene(scenario, step, window);
             editor.cursor_visible = !editor.cursor_visible;
             cx.notify();
         }),
-        Scenario::Typing => cx.bench_renderer(editor.clone(), |editor, _, cx| {
+        Scenario::Typing => cx.bench_renderer(editor.clone(), |editor, window, cx| {
             step += 1;
+            digest_scene(scenario, step, window);
             if step.is_multiple_of(32) {
                 editor.start_typing_burst(140 + (step / 32) % 8);
             }
@@ -1809,23 +1874,29 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
         }),
         Scenario::EditorScroll => cx.bench_renderer(editor.clone(), |editor, window, cx| {
             step += 1;
+            digest_scene(scenario, step, window);
             editor.scroll_down(window);
             cx.notify();
         }),
         Scenario::ProjectPanelNavigation => {
-            cx.bench_renderer(project_panel.clone(), |project_panel, _, cx| {
+            cx.bench_renderer(project_panel.clone(), |project_panel, window, cx| {
                 step += 1;
+                digest_scene(scenario, step, window);
                 project_panel.select_next();
                 cx.notify();
             })
         }
-        Scenario::AgentStreaming => cx.bench_renderer(agent_panel.clone(), |agent_panel, _, cx| {
-            step += 1;
-            agent_panel.stream_word();
-            cx.notify();
-        }),
+        Scenario::AgentStreaming => {
+            cx.bench_renderer(agent_panel.clone(), |agent_panel, window, cx| {
+                step += 1;
+                digest_scene(scenario, step, window);
+                agent_panel.stream_word();
+                cx.notify();
+            })
+        }
         Scenario::Hover => cx.bench_renderer(workspace.clone(), |_, window, cx| {
             step += 1;
+            digest_scene(scenario, step, window);
             window.dispatch_event(
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: hover_position(step),
@@ -1837,10 +1908,12 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
         }),
         Scenario::WindowResize => window.bench_window(|window| {
             step += 1;
+            window.update(|window, _| digest_scene(scenario, step, window));
             window.simulate_resize(resize_viewport(step));
         }),
         Scenario::FontZoom => cx.bench_renderer(workspace.clone(), |workspace, window, cx| {
             step += 1;
+            digest_scene(scenario, step, window);
             workspace.set_font_size(zoom_font_size(step), window, cx);
         }),
     }
