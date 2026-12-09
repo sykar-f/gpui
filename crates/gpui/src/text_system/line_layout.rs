@@ -1,6 +1,5 @@
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
-use gpui_util::collections::{FxHashMap, FxHashSet};
-use itertools::Itertools;
+use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 use std::{
     borrow::Borrow,
@@ -389,35 +388,41 @@ impl LineLayout {
         // Shaping can combine characters across a line break opportunity, so we ignore those
         // break opportunities that would separate them.
         let WrapScratch {
-            glyph_indices,
+            glyph_starts,
             break_indices,
+            glyphs,
         } = scratch;
-        glyph_indices.clear();
-        glyph_indices.extend(
-            self.runs
-                .iter()
-                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
-        );
+        glyph_starts.clear();
+        glyph_starts.resize(text.len() / 64 + 1, 0);
+        glyphs.clear();
+        for (run_ix, run) in self.runs.iter().enumerate() {
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                let index = glyph.index;
+                let word = index / 64;
+                if word >= glyph_starts.len() {
+                    glyph_starts.resize(word + 1, 0);
+                }
+                glyph_starts[word] |= 1 << (index % 64);
+                // Glyphs of one cluster share a source index: only the first is a candidate.
+                if glyphs.last().is_none_or(|last| last.index != index) {
+                    glyphs.push(WrapGlyph {
+                        boundary: WrapBoundary { run_ix, glyph_ix },
+                        index,
+                        x: glyph.position.x,
+                    });
+                }
+            }
+        }
+        let glyph_starts_at = |index: usize| {
+            glyph_starts
+                .get(index / 64)
+                .is_some_and(|word| word & (1 << (index % 64)) != 0)
+        };
         break_indices.clear();
         break_indices
-            .extend(LineWrapper::break_indices(text).filter(|index| glyph_indices.contains(index)));
-        let mut glyphs = self
-            .runs
-            .iter()
-            .enumerate()
-            .flat_map(move |(run_ix, run)| {
-                run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
-                    (
-                        WrapBoundary { run_ix, glyph_ix },
-                        glyph.index,
-                        glyph.position.x,
-                    )
-                })
-            })
-            .dedup_by(|(_, previous_index, ..), (_, index, ..)| previous_index == index)
-            .peekable();
+            .extend(LineWrapper::break_indices(text).filter(|&index| glyph_starts_at(index)));
 
-        while let Some((boundary, index, x)) = glyphs.next() {
+        for (position, &WrapGlyph { boundary, index, x }) in glyphs.iter().enumerate() {
             let byte = text.as_bytes()[index];
             if byte == b'\n' {
                 continue;
@@ -445,7 +450,7 @@ impl LineLayout {
                 current_segment = Some(start..end);
             }
 
-            let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
+            let next_x = glyphs.get(position + 1).map_or(self.width, |next| next.x);
             let width = next_x - last_boundary_x;
 
             if width > wrap_width && boundary > last_boundary {
@@ -678,8 +683,19 @@ pub(crate) struct LineLayoutCache {
 
 #[derive(Default)]
 struct WrapScratch {
-    glyph_indices: FxHashSet<usize>,
+    /// One bit per byte offset of the text, set where a glyph starts.
+    glyph_starts: Vec<u64>,
     break_indices: Vec<usize>,
+    /// The line's glyphs in paint order, keeping only the first of consecutive glyphs
+    /// that share a source index.
+    glyphs: Vec<WrapGlyph>,
+}
+
+#[derive(Clone, Copy)]
+struct WrapGlyph {
+    boundary: WrapBoundary,
+    index: usize,
+    x: Pixels,
 }
 
 #[derive(Default)]
@@ -1268,6 +1284,216 @@ mod tests {
                 glyph_ix: 2
             }],
         );
+    }
+
+    /// `LayoutLine::compute_wrap_boundaries` as it was before it was optimized: the
+    /// reference the current implementation must agree with on every input.
+    fn reference_wrap_boundaries(
+        layout: &LineLayout,
+        text: &str,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+    ) -> SmallVec<[WrapBoundary; 1]> {
+        use gpui_util::collections::FxHashSet;
+        use itertools::Itertools as _;
+
+        let mut boundaries = SmallVec::new();
+        let mut current_segment: Option<Range<usize>> = None;
+        let mut last_candidate_ix = None;
+        let mut last_candidate_x = px(0.);
+        let mut last_boundary = WrapBoundary {
+            run_ix: 0,
+            glyph_ix: 0,
+        };
+        let mut last_boundary_x = px(0.);
+        let glyph_indices: FxHashSet<usize> = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .collect();
+        let break_indices: Vec<usize> = LineWrapper::break_indices(text)
+            .filter(|index| glyph_indices.contains(index))
+            .collect();
+        let mut glyphs = layout
+            .runs
+            .iter()
+            .enumerate()
+            .flat_map(move |(run_ix, run)| {
+                run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
+                    (
+                        WrapBoundary { run_ix, glyph_ix },
+                        glyph.index,
+                        glyph.position.x,
+                    )
+                })
+            })
+            .dedup_by(|(_, previous_index, ..), (_, index, ..)| previous_index == index)
+            .peekable();
+
+        while let Some((boundary, index, x)) = glyphs.next() {
+            let byte = text.as_bytes()[index];
+            if byte == b'\n' {
+                continue;
+            }
+
+            if byte != b' '
+                && current_segment
+                    .as_ref()
+                    .is_none_or(|segment| !segment.contains(&index))
+            {
+                let segment = break_indices.partition_point(|break_index| *break_index <= index);
+                if current_segment.is_some() {
+                    last_candidate_ix = Some(boundary);
+                    last_candidate_x = x;
+                }
+                let start = segment
+                    .checked_sub(1)
+                    .and_then(|previous| break_indices.get(previous))
+                    .copied()
+                    .unwrap_or(0);
+                let end = break_indices.get(segment).copied().unwrap_or(text.len());
+                current_segment = Some(start..end);
+            }
+
+            let next_x = glyphs.peek().map_or(layout.width, |(_, _, x)| *x);
+            let width = next_x - last_boundary_x;
+
+            if width > wrap_width && boundary > last_boundary {
+                if let Some(max_lines) = max_lines
+                    && boundaries.len() >= max_lines.saturating_sub(1)
+                {
+                    break;
+                }
+
+                if let Some(last_candidate_ix) = last_candidate_ix.take() {
+                    last_boundary = last_candidate_ix;
+                    last_boundary_x = last_candidate_x;
+                } else {
+                    last_boundary = boundary;
+                    last_boundary_x = x;
+                }
+                boundaries.push(last_boundary);
+            }
+        }
+
+        boundaries
+    }
+
+    /// Builds a shaped-looking layout of `text`: glyphs that skip characters (ligatures),
+    /// clusters of several glyphs per character, zero advances, right-to-left stretches
+    /// painted in reverse source order, and runs split anywhere.
+    fn random_layout(text: &str, rng: &mut impl rand::Rng) -> LineLayout {
+        let mut indices = Vec::new();
+        for (index, _) in text.char_indices() {
+            match rng.random_range(0..10) {
+                0 if index > 0 => {}
+                1 => indices.extend([index, index]),
+                _ => indices.push(index),
+            }
+        }
+        if rng.random_bool(0.3) && indices.len() > 1 {
+            let start = rng.random_range(0..indices.len());
+            let end = rng.random_range(start..=indices.len());
+            indices[start..end].reverse();
+        }
+        let mut x = px(0.);
+        let mut runs = Vec::new();
+        let mut glyphs = ShapedGlyphs::default();
+        for index in indices {
+            if !glyphs.is_empty() && rng.random_bool(0.1) {
+                runs.push(ShapedRun {
+                    font_id: FontId(runs.len()),
+                    glyphs: std::mem::take(&mut glyphs),
+                });
+            }
+            glyphs.push(glyph_at(x.into(), index));
+            x += px(rng.random_range(0..=12) as f32 * 0.75);
+        }
+        runs.push(ShapedRun {
+            font_id: FontId(runs.len()),
+            glyphs,
+        });
+        LineLayout {
+            font_size: px(16.),
+            width: x,
+            ascent: px(12.),
+            descent: px(4.),
+            runs,
+            len: text.len(),
+        }
+    }
+
+    #[test]
+    fn test_wrap_boundaries_match_the_reference_implementation() {
+        use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+
+        const PIECES: &[&str] = &[
+            "a",
+            "b",
+            "word",
+            "Type",
+            "fi",
+            "ffl",
+            "1",
+            "2.5",
+            " ",
+            " ",
+            " ",
+            "  ",
+            "-",
+            ",",
+            ".",
+            "(",
+            ")",
+            "\"",
+            "/",
+            "\t",
+            "\n",
+            "é",
+            "e\u{301}",
+            "你",
+            "好",
+            "。",
+            "אבג",
+            " דהו",
+            "مرحبا",
+            "🙂",
+            "👨‍👩‍👧",
+            "🇫🇷",
+            "\u{200b}",
+            "\u{a0}",
+        ];
+        let mut rng = StdRng::seed_from_u64(0x5eed);
+        let mut scratch = WrapScratch::default();
+        for _ in 0..600 {
+            let mut text = String::new();
+            for _ in 0..rng.random_range(0..80) {
+                text.push_str(PIECES[rng.random_range(0..PIECES.len())]);
+            }
+            if text.is_empty() {
+                continue;
+            }
+            let layout = random_layout(&text, &mut rng);
+            for wrap_width in [
+                0.,
+                1.,
+                7.5,
+                20.,
+                45.,
+                100.,
+                1000.,
+                rng.random_range(0. ..300.),
+            ] {
+                for max_lines in [None, Some(0), Some(1), Some(2), Some(5)] {
+                    let wrap_width = px(wrap_width);
+                    assert_eq!(
+                        layout.compute_wrap_boundaries(&text, wrap_width, max_lines, &mut scratch),
+                        reference_wrap_boundaries(&layout, &text, wrap_width, max_lines),
+                        "{text:?} at {wrap_width:?}, max_lines {max_lines:?}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]
