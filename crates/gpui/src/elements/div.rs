@@ -1873,14 +1873,29 @@ impl InteractivityBox {
         if crate::window::draw_in_progress() {
             let base_style = pooled_style_refinement();
             Self::Arena(crate::window::with_element_arena(|arena| {
-                arena.alloc(|| {
-                    ArenaInteractivity(ManuallyDrop::new(Interactivity::with_base_style(
-                        base_style,
-                    )))
+                arena.alloc(|| ArenaInteractivity {
+                    interactivity: ManuallyDrop::new(Interactivity::with_base_style(base_style)),
+                    computed_style: None,
                 })
             }))
         } else {
             Self::Heap(Box::default())
+        }
+    }
+
+    /// The interactivity, and where its style computed during this frame's layout is kept
+    /// for the later phases, if it has such a place.
+    #[inline]
+    fn with_computed_style(&mut self) -> (&mut Interactivity, Option<&mut Option<Style>>) {
+        match self {
+            Self::Arena(arena_interactivity) => {
+                let ArenaInteractivity {
+                    interactivity,
+                    computed_style,
+                } = &mut **arena_interactivity;
+                (interactivity, Some(computed_style))
+            }
+            Self::Heap(interactivity) => (interactivity, None),
         }
     }
 }
@@ -1891,25 +1906,49 @@ impl std::ops::Deref for InteractivityBox {
     #[inline]
     fn deref(&self) -> &Interactivity {
         match self {
-            Self::Arena(interactivity) => &interactivity.0,
+            Self::Arena(interactivity) => &interactivity.interactivity,
             Self::Heap(interactivity) => interactivity,
         }
     }
 }
 
+/// Any change to the interactivity, which builders and code outside the div's own phases
+/// make through here, forgets the style computed for it: a caller that lays out a `Div`,
+/// changes its style or adds a hover style, then paints it, gets the new style painted.
+/// The div's phases reach the interactivity through [`InteractivityBox::with_computed_style`]
+/// instead.
 impl std::ops::DerefMut for InteractivityBox {
     #[inline]
     fn deref_mut(&mut self) -> &mut Interactivity {
         match self {
-            Self::Arena(interactivity) => &mut interactivity.0,
+            Self::Arena(interactivity) => {
+                if interactivity.computed_style.is_some() {
+                    forget_computed_style(&mut interactivity.computed_style);
+                }
+                &mut interactivity.interactivity
+            }
             Self::Heap(interactivity) => interactivity,
         }
     }
 }
 
+/// Out of line, so that the builder methods, which all go through `DerefMut`, don't each
+/// carry the code that drops a `Style`.
+#[cold]
+#[inline(never)]
+fn forget_computed_style(computed_style: &mut Option<Style>) {
+    *computed_style = None;
+}
+
 /// An [`Interactivity`] in the element arena. Dropping it returns its `base_style` box to
 /// a per-thread pool, so the divs of the next frame reuse it instead of allocating.
-struct ArenaInteractivity(ManuallyDrop<Interactivity>);
+struct ArenaInteractivity {
+    interactivity: ManuallyDrop<Interactivity>,
+    /// The style computed when the div was laid out this frame, kept for prepaint and
+    /// paint when they would compute the same one (see
+    /// [`Interactivity::style_depends_on_state`]).
+    computed_style: Option<Style>,
+}
 
 impl Drop for ArenaInteractivity {
     fn drop(&mut self) {
@@ -1920,9 +1959,9 @@ impl Drop for ArenaInteractivity {
                 let Interactivity {
                     base_style,
                     $($(#[$attr])* $field,)*
-                } = &mut *self.0;
-                // SAFETY: `self.0` is not used after this. `base_style` is moved out once
-                // and every other field is dropped once.
+                } = &mut *self.interactivity;
+                // SAFETY: `self.interactivity` is not used after this. `base_style` is moved
+                // out once and every other field is dropped once.
                 let base_style = unsafe { ptr::read(base_style) };
                 $(
                     $(#[$attr])*
@@ -2150,7 +2189,10 @@ impl Element for Div {
         _prepaint: &mut Self::PrepaintState,
         builder: &mut crate::A11ySubtreeBuilder,
     ) {
-        if let Some(f) = self.interactivity.a11y_synthetic_children.take() {
+        // Runs between prepaint and paint. Taking the builder leaves the style as it is, so
+        // this goes around `DerefMut`, which would forget the style computed for paint.
+        let (interactivity, _) = self.interactivity.with_computed_style();
+        if let Some(f) = interactivity.a11y_synthetic_children.take() {
             f(builder);
         }
     }
@@ -2169,10 +2211,12 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
+        let (interactivity, computed_style) = self.interactivity.with_computed_style();
         let layout_id = window.with_image_cache(image_cache, |window| {
-            self.interactivity.request_layout_by_ref(
+            interactivity.request_layout_by_ref(
                 global_id,
                 inspector_id,
+                computed_style,
                 window,
                 cx,
                 |style, window, cx| {
@@ -2243,11 +2287,13 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
-        self.interactivity.prepaint(
+        let (interactivity, computed_style) = self.interactivity.with_computed_style();
+        interactivity.prepaint_with_computed_style(
             global_id,
             inspector_id,
             bounds,
             content_size,
+            computed_style.and_then(|style| style.as_ref()),
             window,
             cx,
             |style, scroll_offset, hitbox, window, cx| {
@@ -2298,12 +2344,14 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
+        let (interactivity, computed_style) = self.interactivity.with_computed_style();
         window.with_image_cache(image_cache, |window| {
-            self.interactivity.paint(
+            interactivity.paint_with_computed_style(
                 global_id,
                 inspector_id,
                 bounds,
                 hitbox.as_ref(),
+                computed_style.and_then(|style| style.as_ref()),
                 window,
                 cx,
                 |style, window, cx| {
@@ -2521,10 +2569,15 @@ impl Interactivity {
 
     /// Like [`Self::request_layout`], but lends `f` the style instead of moving it, which
     /// spares copying it.
+    ///
+    /// If `computed_style` is given, the style is computed there, and left there for
+    /// [`Self::prepaint_with_computed_style`] and [`Self::paint_with_computed_style`] when
+    /// they would compute the same one; otherwise it is set to `None`.
     pub(crate) fn request_layout_by_ref(
         &mut self,
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
+        computed_style: Option<&mut Option<Style>>,
         window: &mut Window,
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App) -> LayoutId,
@@ -2534,10 +2587,20 @@ impl Interactivity {
             inspector_id,
             window,
             cx,
-            |this, element_state, window, cx| {
-                let mut style = Style::default();
-                this.refine_style(&mut style, None, element_state, window, cx);
-                f(&style, window, cx)
+            |this, element_state, window, cx| match computed_style {
+                Some(computed_style) if !this.style_depends_on_state() => {
+                    let style = computed_style.insert(Style::default());
+                    this.refine_style(style, None, element_state, window, cx);
+                    f(style, window, cx)
+                }
+                computed_style => {
+                    if let Some(computed_style) = computed_style {
+                        *computed_style = None;
+                    }
+                    let mut style = Style::default();
+                    this.refine_style(&mut style, None, element_state, window, cx);
+                    f(&style, window, cx)
+                }
             },
         )
     }
@@ -2642,9 +2705,35 @@ impl Interactivity {
     pub fn prepaint<R>(
         &mut self,
         global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        content_size: Size<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
+    ) -> R {
+        self.prepaint_with_computed_style(
+            global_id,
+            inspector_id,
+            bounds,
+            content_size,
+            None,
+            window,
+            cx,
+            f,
+        )
+    }
+
+    /// Like [`Self::prepaint`], given the style that [`Self::request_layout_by_ref`] left
+    /// this frame, if any.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepaint_with_computed_style<R>(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         content_size: Size<Pixels>,
+        computed_style: Option<&Style>,
         window: &mut Window,
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
@@ -2696,8 +2785,15 @@ impl Interactivity {
             |element_state, window| {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
-                let mut style = Style::default();
-                self.refine_style(&mut style, None, element_state.as_mut(), window, cx);
+                let mut computed_here = None;
+                let style = self.style_for_phase(
+                    computed_style,
+                    &mut computed_here,
+                    None,
+                    element_state.as_mut(),
+                    window,
+                    cx,
+                );
 
                 if let Some(element_state) = element_state.as_mut() {
                     if let Some(clicked_state) = element_state.clicked_state.as_ref() {
@@ -2728,7 +2824,7 @@ impl Interactivity {
                     window.with_content_mask(
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+                            let hitbox = if self.should_insert_hitbox(style, window, cx) {
                                 Some(window.insert_hitbox(bounds, self.hitbox_behavior))
                             } else {
                                 None
@@ -2748,9 +2844,9 @@ impl Interactivity {
                             }
 
                             let scroll_offset =
-                                self.clamp_scroll_position(bounds, &style, window, cx);
+                                self.clamp_scroll_position(bounds, style, window, cx);
                             let result = window.with_element_opacity(style.opacity, |window| {
-                                f(&style, scroll_offset, hitbox, window, cx)
+                                f(style, scroll_offset, hitbox, window, cx)
                             });
                             (result, element_state)
                         },
@@ -2872,9 +2968,26 @@ impl Interactivity {
     pub fn paint(
         &mut self,
         global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&Style, &mut Window, &mut App),
+    ) {
+        self.paint_with_computed_style(global_id, inspector_id, bounds, hitbox, None, window, cx, f)
+    }
+
+    /// Like [`Self::paint`], given the style that [`Self::request_layout_by_ref`] left
+    /// this frame, if any.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_with_computed_style(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         hitbox: Option<&Hitbox>,
+        computed_style: Option<&Style>,
         window: &mut Window,
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
@@ -2886,8 +2999,15 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
-                let mut style = Style::default();
-                self.refine_style(&mut style, hitbox, element_state.as_mut(), window, cx);
+                let mut computed_here = None;
+                let style = self.style_for_phase(
+                    computed_style,
+                    &mut computed_here,
+                    hitbox,
+                    element_state.as_mut(),
+                    window,
+                    cx,
+                );
 
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -2928,7 +3048,7 @@ impl Interactivity {
                                         if let Some(hitbox) = hitbox {
                                             #[cfg(debug_assertions)]
                                             self.paint_debug_info(
-                                                global_id, hitbox, &style, window, cx,
+                                                global_id, hitbox, style, window, cx,
                                             );
 
                                             if let Some(drag) = cx.active_drag.as_ref() {
@@ -2958,7 +3078,7 @@ impl Interactivity {
                                                 window,
                                                 cx,
                                             );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
+                                            self.paint_scroll_listener(hitbox, style, window, cx);
                                         }
 
                                         self.paint_keyboard_listeners(window, cx);
@@ -2978,7 +3098,7 @@ impl Interactivity {
                                             }
                                         }
 
-                                        f(&style, window, cx);
+                                        f(style, window, cx);
 
                                         if let Some(_hitbox) = hitbox {
                                             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3800,6 +3920,80 @@ impl Interactivity {
         let mut style = Style::default();
         self.refine_style(&mut style, hitbox, element_state, window, cx);
         style
+    }
+
+    /// Whether this element's style can depend on its state (focus, hover, press), so that
+    /// computing it again later in the same frame can give a different result. When it
+    /// can't, the style is the base style alone in every phase, except in a paint with a
+    /// hitbox during a drag, which sets the cursor and may apply drag-over styles.
+    #[inline]
+    fn style_depends_on_state(&self) -> bool {
+        self.focus_style.is_some()
+            || self.in_focus_style.is_some()
+            || self.focus_visible_style.is_some()
+            || self.hover_style.is_some()
+            || self.group_hover_style.is_some()
+            || self.active_style.is_some()
+            || self.group_active_style.is_some()
+    }
+
+    /// The style for the current phase: `computed_style`, the style computed when the
+    /// element was laid out this frame, when computing it again would give the same result,
+    /// otherwise a newly computed one written to `computed_here`.
+    #[inline]
+    fn style_for_phase<'a>(
+        &self,
+        computed_style: Option<&'a Style>,
+        computed_here: &'a mut Option<Style>,
+        hitbox: Option<&Hitbox>,
+        element_state: Option<&mut InteractiveElementState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> &'a Style {
+        if let Some(computed_style) = computed_style
+            && !self.style_depends_on_state()
+            && !(hitbox.is_some() && cx.has_active_drag())
+        {
+            // `refine_style` records that the element has not been clicked yet; keep doing so.
+            if let Some(element_state) = element_state {
+                element_state
+                    .clicked_state
+                    .get_or_insert_with(Default::default);
+                #[cfg(test)]
+                self.assert_style_is_current(
+                    computed_style,
+                    hitbox,
+                    Some(element_state),
+                    window,
+                    cx,
+                );
+            } else {
+                #[cfg(test)]
+                self.assert_style_is_current(computed_style, hitbox, None, window, cx);
+            }
+            computed_style
+        } else {
+            let style = computed_here.insert(Style::default());
+            self.refine_style(style, hitbox, element_state, window, cx);
+            style
+        }
+    }
+
+    /// Checks, in tests, that a style reused from an earlier phase is the one this phase
+    /// would compute.
+    #[cfg(test)]
+    fn assert_style_is_current(
+        &self,
+        style: &Style,
+        hitbox: Option<&Hitbox>,
+        element_state: Option<&mut InteractiveElementState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut current = Style::default();
+        self.refine_style(&mut current, hitbox, element_state, window, cx);
+        assert_eq!(format!("{style:?}"), format!("{current:?}"));
+        tests::STYLES_REUSED.with(|count| count.set(count.get() + 1));
     }
 
     /// Applies the base style and the styles for the element's current state to `style`,
@@ -6301,23 +6495,22 @@ mod tests {
         base_style.size.width = Some(px(77.).into());
         let base_style_ptr: *const StyleRefinement = &*base_style;
 
-        let mut interactivity = arena.alloc(|| {
-            ArenaInteractivity(ManuallyDrop::new(Interactivity::with_base_style(
-                base_style,
-            )))
+        let mut interactivity = arena.alloc(|| ArenaInteractivity {
+            interactivity: ManuallyDrop::new(Interactivity::with_base_style(base_style)),
+            computed_style: Some(Style::default()),
         });
         let captured = witness.clone();
         interactivity
-            .0
+            .interactivity
             .click_listeners
             .push(Rc::new(move |_, _, _| {
                 let _ = &captured;
             }));
         let captured = witness.clone();
-        interactivity.0.hover_listener = Some(Box::new(move |_, _, _| {
+        interactivity.interactivity.hover_listener = Some(Box::new(move |_, _, _| {
             let _ = &captured;
         }));
-        interactivity.0.group = Some("group".into());
+        interactivity.interactivity.group = Some("group".into());
         drop(interactivity);
         assert_eq!(Rc::strong_count(&witness), 3);
 
@@ -6391,18 +6584,7 @@ mod tests {
 
     impl NestedTextStyleView {
         fn probe(&self) -> impl IntoElement + use<> {
-            let seen_in_prepaint = self.seen.clone();
-            let seen_in_paint = self.seen.clone();
-            canvas(
-                move |_, window, _| {
-                    let color = window.text_style().color;
-                    seen_in_prepaint.borrow_mut().prepaint.push(color);
-                },
-                move |_, _, window, _| {
-                    let color = window.text_style().color;
-                    seen_in_paint.borrow_mut().paint.push(color);
-                },
-            )
+            text_color_probe(&self.seen)
         }
     }
 
@@ -6443,5 +6625,318 @@ mod tests {
         let seen = seen.borrow();
         assert_eq!(seen.prepaint, [crate::blue(), crate::red()]);
         assert_eq!(seen.paint, [crate::blue(), crate::red()]);
+    }
+
+    thread_local! {
+        /// How many times a div reused the style computed in its layout phase, with that
+        /// style checked against a newly computed one (see `assert_style_is_current`).
+        pub(super) static STYLES_REUSED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn text_color_probe(seen: &Rc<RefCell<SeenTextColors>>) -> impl IntoElement + use<> {
+        let seen_in_prepaint = seen.clone();
+        let seen_in_paint = seen.clone();
+        canvas(
+            move |_, window, _| {
+                let color = window.text_style().color;
+                seen_in_prepaint.borrow_mut().prepaint.push(color);
+            },
+            move |_, _, window, _| {
+                let color = window.text_style().color;
+                seen_in_paint.borrow_mut().paint.push(color);
+            },
+        )
+    }
+
+    struct HoverTextColorView {
+        seen: Rc<RefCell<SeenTextColors>>,
+    }
+
+    impl Render for HoverTextColorView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .size(px(50.))
+                    .text_color(crate::blue())
+                    .hover(|style| style.text_color(crate::red()))
+                    .child(text_color_probe(&self.seen)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn div_with_state_styles_restyles_between_phases(cx: &mut TestAppContext) {
+        let seen = Rc::new(RefCell::new(SeenTextColors::default()));
+        let window = cx.add_window({
+            let seen = seen.clone();
+            move |_, _| HoverTextColorView { seen }
+        });
+        let window = AnyWindowHandle::from(window);
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            *seen.borrow_mut() = SeenTextColors::default();
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        // The div has no id, so nothing remembers that it was hovered before its hitbox is
+        // tested in paint: layout and prepaint see it unhovered, paint sees it hovered. A
+        // style kept from layout would paint it unhovered.
+        let seen = seen.borrow();
+        assert_eq!(seen.prepaint, [crate::blue()]);
+        assert_eq!(seen.paint, [crate::red()]);
+    }
+
+    struct StaticStylesView {
+        focus_handle: FocusHandle,
+    }
+
+    impl Render for StaticStylesView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .font_family("Helvetica")
+                .text_size(px(13.))
+                .child(
+                    div()
+                        .id("clickable")
+                        .size(px(40.))
+                        .bg(crate::red())
+                        .border_1()
+                        .border_color(crate::blue())
+                        .rounded_md()
+                        .shadow_md()
+                        .cursor_pointer()
+                        .on_click(|_, _, _| {})
+                        .child("clickable"),
+                )
+                .child(
+                    div()
+                        .id("focusable")
+                        .track_focus(&self.focus_handle)
+                        .h(px(20.))
+                        .overflow_hidden()
+                        .opacity(0.5)
+                        .text_color(crate::green())
+                        .child("focusable"),
+                )
+                .child(
+                    div()
+                        .id("scrollable")
+                        .h(px(20.))
+                        .overflow_y_scroll()
+                        .child(div().h(px(100.)).child("tall")),
+                )
+                .child(div().w(px(10.)).h(px(10.)).invisible())
+        }
+    }
+
+    #[gpui::test]
+    fn div_styles_reused_between_phases_match_recomputed_ones(cx: &mut TestAppContext) {
+        let focus_handle = cx.update(|cx| cx.focus_handle());
+        let window = cx.add_window({
+            let focus_handle = focus_handle.clone();
+            move |_, _| StaticStylesView { focus_handle }
+        });
+        let window = AnyWindowHandle::from(window);
+        let reused_before = STYLES_REUSED.with(Cell::get);
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+
+        // Every style reused in prepaint or paint is compared with a newly computed one by
+        // `assert_style_is_current`, through hover, press, focus and a drag.
+        draw(cx);
+        let clickable = point(px(20.), px(20.));
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_mouse_move(clickable, cx);
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: clickable,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        draw(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: clickable,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        focus_and_draw(cx, window, &focus_handle);
+        key_down(cx, window, "a");
+        draw(cx);
+
+        cx.update(|cx| {
+            cx.active_drag = Some(AnyDrag {
+                view: cx.new(|_| crate::EmptyView).into(),
+                value: Arc::new(()),
+                cursor_offset: Point::default(),
+                cursor_style: Some(crate::CursorStyle::ClosedHand),
+                external_payload_source: None,
+            });
+        });
+        draw(cx);
+        cx.update(|cx| cx.active_drag = None);
+        draw(cx);
+
+        assert!(STYLES_REUSED.with(Cell::get) > reused_before);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ChangeBetweenPhases {
+        Background,
+        HoverStyle,
+    }
+
+    /// Lays out and paints a blue `Div` like a third-party element embedding one might,
+    /// changing it between the phases.
+    struct RestylingWrapper {
+        div: Div,
+        change: ChangeBetweenPhases,
+    }
+
+    impl Element for RestylingWrapper {
+        type RequestLayoutState = DivFrameState;
+        type PrepaintState = Option<Hitbox>;
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _id: Option<&GlobalElementId>,
+            _inspector_id: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, Self::RequestLayoutState) {
+            let layout = self.div.request_layout(None, None, window, cx);
+            if let ChangeBetweenPhases::HoverStyle = self.change {
+                self.div.interactivity().hover_style =
+                    Some(Box::new(StyleRefinement::default().bg(crate::red())));
+            }
+            layout
+        }
+
+        fn prepaint(
+            &mut self,
+            _id: Option<&GlobalElementId>,
+            _inspector_id: Option<&InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            request_layout: &mut Self::RequestLayoutState,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Self::PrepaintState {
+            self.div
+                .prepaint(None, None, bounds, request_layout, window, cx)
+        }
+
+        fn paint(
+            &mut self,
+            _id: Option<&GlobalElementId>,
+            _inspector_id: Option<&InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            request_layout: &mut Self::RequestLayoutState,
+            prepaint: &mut Self::PrepaintState,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            if let ChangeBetweenPhases::Background = self.change {
+                self.div.style().background = Some(crate::red().into());
+            }
+            self.div
+                .paint(None, None, bounds, request_layout, prepaint, window, cx);
+        }
+    }
+
+    struct RestylingWrapperView {
+        change: ChangeBetweenPhases,
+    }
+
+    impl Render for RestylingWrapperView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(RestylingWrapper {
+                div: div().size(px(30.)).bg(crate::blue()),
+                change: self.change,
+            })
+        }
+    }
+
+    fn draw_and_get_quad_colors(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+    ) -> Vec<crate::Hsla> {
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .map(|quad| quad.background.solid)
+                .collect()
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn div_restyled_by_its_owner_after_layout_paints_the_new_style(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| RestylingWrapperView {
+            change: ChangeBetweenPhases::Background,
+        });
+        let window = AnyWindowHandle::from(window);
+        assert_eq!(draw_and_get_quad_colors(cx, window), [crate::red()]);
+    }
+
+    #[gpui::test]
+    fn div_given_a_hover_style_by_its_owner_after_layout_is_hovered(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| RestylingWrapperView {
+            change: ChangeBetweenPhases::HoverStyle,
+        });
+        let window = AnyWindowHandle::from(window);
+        let move_mouse = |cx: &mut TestAppContext, position| {
+            cx.update_window(window, |_, window, cx| {
+                window.simulate_mouse_move(position, cx);
+            })
+            .unwrap();
+        };
+        move_mouse(cx, point(px(100.), px(100.)));
+        assert_eq!(draw_and_get_quad_colors(cx, window), [crate::blue()]);
+        move_mouse(cx, point(px(10.), px(10.)));
+        assert_eq!(draw_and_get_quad_colors(cx, window), [crate::red()]);
     }
 }
