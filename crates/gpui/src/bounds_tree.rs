@@ -410,11 +410,35 @@ impl<Child: Copy + Default> Page<Child> {
         self.restore_key_order(slot);
     }
 
+    /// Replaces this page's entries with the `entries` that `indices` name, in
+    /// key order. Among equal keys, entries keep their order in `indices`, as
+    /// if they had been pushed one by one.
+    fn fill(&mut self, entries: &[Entry<Child>; PAGE_CAPACITY + 1], indices: &[(i32, u8)]) {
+        debug_assert!(indices.len() <= PAGE_CAPACITY);
+        let mut sorted = [0u8; PAGE_CAPACITY];
+        for (count, &(_, index)) in indices.iter().enumerate() {
+            let key = entries[usize::from(index)].key;
+            let mut slot = count;
+            while slot > 0 && entries[usize::from(sorted[slot - 1])].key > key {
+                sorted[slot] = sorted[slot - 1];
+                slot -= 1;
+            }
+            sorted[slot] = index;
+        }
+        for (slot, &index) in sorted.iter().take(indices.len()).enumerate() {
+            let entry = &entries[usize::from(index)];
+            self.lanes.set(slot, entry.bounds);
+            self.keys[slot] = entry.key;
+            self.children[slot] = entry.child;
+        }
+        self.len = indices.len() as u8;
+    }
+
     /// Splits this full page and `extra` along the longer axis of their union,
     /// keeping [`SPLIT_LEFT_LEN`] entries here and returning the rest as a new page.
     fn split(&mut self, extra: Entry<Child>) -> Self {
         debug_assert!(self.is_full());
-        let mut entries: [Entry<Child>; PAGE_CAPACITY + 1] = std::array::from_fn(|slot| {
+        let entries: [Entry<Child>; PAGE_CAPACITY + 1] = std::array::from_fn(|slot| {
             if slot < PAGE_CAPACITY {
                 self.entry(slot)
             } else {
@@ -429,7 +453,7 @@ impl<Child: Copy + Default> Page<Child> {
         let width = heuristic_extent(union.min_x, union.max_x);
         let height = heuristic_extent(union.min_y, union.max_y);
         let split_along_x = height.partial_cmp(&width) != Some(Ordering::Greater);
-        let mut centers: [f32; PAGE_CAPACITY + 1] = std::array::from_fn(|slot| {
+        let centers: [f32; PAGE_CAPACITY + 1] = std::array::from_fn(|slot| {
             let bounds = &entries[slot].bounds;
             if split_along_x {
                 heuristic_center(bounds.min_x, bounds.max_x)
@@ -438,25 +462,27 @@ impl<Child: Copy + Default> Page<Child> {
             }
         });
 
-        // Insertion sort with `total_cmp` handles NaN centers without panicking.
-        for start in 1..entries.len() {
-            let mut slot = start;
-            while slot > 0 && centers[slot - 1].total_cmp(&centers[slot]) == Ordering::Greater {
-                centers.swap(slot - 1, slot);
-                entries.swap(slot - 1, slot);
-                slot -= 1;
+        // Sorting indices is cheaper than moving entries. Comparing the centers'
+        // `total_order_bits` compares them like `total_cmp`, which handles NaN
+        // centers without panicking, and insertion sort is stable.
+        let mut by_center: [(i32, u8); PAGE_CAPACITY + 1] = std::array::from_fn(|index| {
+            (
+                total_order_bits(centers[index].to_bits() as i32),
+                index as u8,
+            )
+        });
+        for start in 1..by_center.len() {
+            let mut index = start;
+            while index > 0 && by_center[index - 1].0 > by_center[index].0 {
+                by_center.swap(index - 1, index);
+                index -= 1;
             }
         }
 
-        let mut entries = entries.into_iter();
-        self.len = 0;
-        for entry in entries.by_ref().take(SPLIT_LEFT_LEN) {
-            self.push(entry);
-        }
+        let (left, right) = by_center.split_at(SPLIT_LEFT_LEN);
+        self.fill(&entries, left);
         let mut sibling = Self::new();
-        for entry in entries {
-            sibling.push(entry);
-        }
+        sibling.fill(&entries, right);
         sibling
     }
 }
@@ -1650,6 +1676,12 @@ mod tests {
         page
     }
 
+    fn used_entries<Child: Copy + Default>(page: &Page<Child>) -> Vec<(NodeBounds, Key, Child)> {
+        (0..page.len())
+            .map(|slot| (page.lanes.get(slot), page.keys[slot], page.children[slot]))
+            .collect()
+    }
+
     /// The first stored bounds that the new bounds with its key makes
     /// redundant, found one slot at a time.
     fn subsumed_slot_reference(page: &LeafPage, bounds: &NodeBounds, key: Key) -> Option<usize> {
@@ -1677,6 +1709,61 @@ mod tests {
                 subsumed_slot_reference(&page, &bounds, key),
                 "{page:?} {bounds:?} {key:?}"
             );
+        }
+    }
+
+    /// Splits like `Page::split` by moving whole entries: a stable sort by
+    /// center, then pushing each half one entry at a time.
+    fn split_reference<Child: Copy + Default>(
+        page: &mut Page<Child>,
+        extra: Entry<Child>,
+    ) -> Page<Child> {
+        let mut entries: Vec<Entry<Child>> = (0..PAGE_CAPACITY)
+            .map(|slot| page.entry(slot))
+            .chain([extra])
+            .collect();
+        let mut union = entries[0].bounds;
+        for entry in &entries[1..] {
+            union = union.union(&entry.bounds);
+        }
+        let width = heuristic_extent(union.min_x, union.max_x);
+        let height = heuristic_extent(union.min_y, union.max_y);
+        let split_along_x = height.partial_cmp(&width) != Some(Ordering::Greater);
+        let center = |entry: &Entry<Child>| {
+            let bounds = &entry.bounds;
+            if split_along_x {
+                heuristic_center(bounds.min_x, bounds.max_x)
+            } else {
+                heuristic_center(bounds.min_y, bounds.max_y)
+            }
+        };
+        entries.sort_by(|a, b| center(a).total_cmp(&center(b)));
+        page.len = 0;
+        for entry in &entries[..SPLIT_LEFT_LEN] {
+            page.push(*entry);
+        }
+        let mut sibling = Page::new();
+        for entry in &entries[SPLIT_LEFT_LEN..] {
+            sibling.push(*entry);
+        }
+        sibling
+    }
+
+    #[test]
+    fn test_split_matches_reference() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(22);
+        for _ in 0..20_000 {
+            let mut page = random_page(&mut rng, PAGE_CAPACITY, NodeId::internal_page);
+            let extra = Entry {
+                bounds: random_node_bounds(&mut rng),
+                key: random_key(&mut rng),
+                child: NodeId::internal_page(2 * PAGE_CAPACITY),
+            };
+            let mut expected_page = page.clone();
+            let expected_sibling = split_reference(&mut expected_page, extra);
+            let sibling = page.split(extra);
+            assert_eq!(used_entries(&page), used_entries(&expected_page));
+            assert_eq!(used_entries(&sibling), used_entries(&expected_sibling));
         }
     }
 }
