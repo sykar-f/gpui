@@ -47,6 +47,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Changed
 
 - gpui_platform_linux: No longer depends on `smol`, and `gpui`'s `hot-reload` feature uses `async-io` directly instead of `smol`. The Linux sleep and wake listener now runs on GPUI's background executor instead of smol's global executor. ([#297](https://github.com/zed-industries/gpui/pull/297))
+- gpui: Replaying a cached view copies its text a layer at a time instead of a glyph at a time, so frames that reuse views cost less CPU.
 
 ### Fixed
 

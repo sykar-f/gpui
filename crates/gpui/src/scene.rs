@@ -46,6 +46,45 @@ struct Layer {
     /// Whether a native view was painted in the layer, which then can't be
     /// drawn as one: what was painted after the view has to cover it.
     has_native_view: bool,
+    /// The index of the layer's [`PaintOperation::StartLayer`].
+    start: usize,
+    /// Whether another layer was opened inside this one.
+    has_nested_layer: bool,
+    /// Whether an animated sprite was painted in the layer. Its animation
+    /// belongs to this scene, so the sprite can't be copied into another one.
+    has_animation: bool,
+}
+
+/// What [`Scene::replay`] needs to insert a closed layer again without
+/// visiting its primitives one by one: everything [`Scene::insert_layer`]
+/// reads from a [`Layer`].
+#[derive(Clone, Copy)]
+pub(crate) struct LayerSummary {
+    bounds: Bounds<ScaledPixels>,
+    max_kind: PrimitiveKind,
+    max_shared_kind: PrimitiveKind,
+    /// How many operations lie between the layer's `StartLayer` and its
+    /// `EndLayer`, all of them primitives, or [`Self::OPEN`].
+    len: u32,
+}
+
+impl LayerSummary {
+    /// The layer is still open, or can't be replayed as a unit: it holds
+    /// another layer, a native view or an animated sprite.
+    const OPEN: u32 = u32::MAX;
+
+    fn open() -> Self {
+        Self {
+            bounds: Bounds::default(),
+            max_kind: PrimitiveKind::Shadow,
+            max_shared_kind: PrimitiveKind::NativeView,
+            len: Self::OPEN,
+        }
+    }
+
+    fn unit_len(&self) -> Option<usize> {
+        (self.len != Self::OPEN).then_some(self.len as usize)
+    }
 }
 
 #[derive(Default)]
@@ -133,6 +172,11 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        if let Some(&parent) = self.layer_stack.last()
+            && let Some(parent) = self.layers.get_mut(parent)
+        {
+            parent.has_nested_layer = true;
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
@@ -140,12 +184,32 @@ impl Scene {
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
             has_native_view: false,
+            start: self.paint_operations.len(),
+            has_nested_layer: false,
+            has_animation: false,
         });
-        self.paint_operations.push(PaintOperation::StartLayer);
+        self.paint_operations
+            .push(PaintOperation::StartLayer(LayerSummary::open()));
     }
 
     pub fn pop_layer(&mut self) {
-        self.layer_stack.pop();
+        if let Some(layer) = self.layer_stack.pop()
+            && let Some(layer) = self.layers.get(layer)
+            && !layer.has_nested_layer
+            && !layer.has_native_view
+            && !layer.has_animation
+            && let Ok(len) = u32::try_from(self.paint_operations.len() - layer.start - 1)
+            && len != LayerSummary::OPEN
+        {
+            // Nothing more can be painted into a closed layer, so this is
+            // what `insert_layer` will read from it.
+            self.paint_operations[layer.start] = PaintOperation::StartLayer(LayerSummary {
+                bounds: layer.bounds,
+                max_kind: layer.max_kind,
+                max_shared_kind: layer.max_shared_kind,
+                len,
+            });
+        }
         if self.layer_stack.is_empty() {
             while let Some(layer) = self.layers.pop_front() {
                 self.insert_layer(layer);
@@ -236,6 +300,10 @@ impl Scene {
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.has_animation |= matches!(
+                &primitive,
+                Primitive::MonochromeSprite(sprite) if sprite.animation != SpriteAnimationId::NONE
+            );
             let index = self.paint_operations.len();
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
@@ -245,7 +313,7 @@ impl Scene {
             let order = self
                 .primitive_bounds
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
-            self.push_primitive(primitive.clone(), order);
+            self.push_primitive_ref(&primitive, order);
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -283,8 +351,44 @@ impl Scene {
         }
     }
 
+    /// Like [`Self::push_primitive`], copying the primitive straight from where it is.
+    fn push_primitive_ref(&mut self, primitive: &Primitive, order: DrawOrder) {
+        match primitive {
+            Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
+            Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
+            Primitive::Path(path) => self.paths.push(PaintedPath {
+                order,
+                ..path.clone()
+            }),
+            Primitive::Underline(underline) => self.underlines.push(Underline {
+                order,
+                ..*underline
+            }),
+            Primitive::MonochromeSprite(sprite) => self
+                .monochrome_sprites
+                .push(MonochromeSprite { order, ..*sprite }),
+            Primitive::SubpixelSprite(sprite) => self
+                .subpixel_sprites
+                .push(SubpixelSprite { order, ..*sprite }),
+            Primitive::PolychromeSprite(sprite) => self
+                .polychrome_sprites
+                .push(PolychromeSprite { order, ..*sprite }),
+            Primitive::Surface(surface) => self.surfaces.push(PaintSurface {
+                order,
+                ..surface.clone()
+            }),
+            Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
+                order,
+                ..*native_view
+            }),
+        }
+    }
+
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
-        for operation in &prev_scene.paint_operations[range] {
+        let operations = &prev_scene.paint_operations[range];
+        let mut index = 0;
+        while let Some(operation) = operations.get(index) {
+            index += 1;
             match operation {
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
@@ -297,8 +401,43 @@ impl Scene {
                         self.insert_primitive(primitive.clone());
                     }
                 }
-                PaintOperation::StartLayer => self.push_layer(),
+                PaintOperation::StartLayer(summary) => {
+                    // A layer nested in an open one is queued behind it, and
+                    // takes its place in the drawing order only then.
+                    if let Some(len) = summary.unit_len()
+                        && self.layer_stack.is_empty()
+                        && let Some(PaintOperation::EndLayer) = operations.get(index + len)
+                    {
+                        self.replay_layer(summary, &operations[index - 1..=index + len]);
+                        index += len + 1;
+                    } else {
+                        self.push_layer();
+                    }
+                }
                 PaintOperation::EndLayer => self.pop_layer(),
+            }
+        }
+    }
+
+    /// Inserts a closed layer of another scene, from its `StartLayer` to its
+    /// `EndLayer`, as painting its primitives again in a layer would.
+    ///
+    /// Each primitive was kept when it was painted, so it would be kept again
+    /// and the layer would end up with the same summary; inserting the layer
+    /// is then all that is left to do.
+    fn replay_layer(&mut self, summary: &LayerSummary, operations: &[PaintOperation]) {
+        debug_assert!(self.layer_stack.is_empty() && self.layers.is_empty());
+        self.paint_operations.extend_from_slice(operations);
+        let primitives = &operations[1..operations.len() - 1];
+        if primitives.is_empty() {
+            return;
+        }
+        let order =
+            self.primitive_bounds
+                .insert(summary.bounds, summary.max_kind, summary.max_shared_kind);
+        for operation in primitives {
+            if let PaintOperation::Primitive(primitive) = operation {
+                self.push_primitive_ref(primitive, order);
             }
         }
     }
@@ -380,11 +519,11 @@ impl Scene {
             underlines_start: 0,
             underlines_iter: self.underlines.iter().peekable(),
             monochrome_sprites_start: 0,
-            monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
+            monochrome_sprites: &self.monochrome_sprites,
             subpixel_sprites_start: 0,
-            subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
+            subpixel_sprites: &self.subpixel_sprites,
             polychrome_sprites_start: 0,
-            polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
+            polychrome_sprites: &self.polychrome_sprites,
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
@@ -482,9 +621,10 @@ impl PrimitiveKind {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
-    StartLayer,
+    StartLayer(LayerSummary),
     EndLayer,
 }
 
@@ -578,11 +718,11 @@ struct BatchIterator<'a> {
     underlines_start: usize,
     underlines_iter: Peekable<slice::Iter<'a, Underline>>,
     monochrome_sprites_start: usize,
-    monochrome_sprites_iter: Peekable<slice::Iter<'a, MonochromeSprite>>,
+    monochrome_sprites: &'a [MonochromeSprite],
     subpixel_sprites_start: usize,
-    subpixel_sprites_iter: Peekable<slice::Iter<'a, SubpixelSprite>>,
+    subpixel_sprites: &'a [SubpixelSprite],
     polychrome_sprites_start: usize,
-    polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
+    polychrome_sprites: &'a [PolychromeSprite],
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
@@ -608,15 +748,21 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::Underline,
             ),
             (
-                self.monochrome_sprites_iter.peek().map(|s| s.order),
+                self.monochrome_sprites
+                    .get(self.monochrome_sprites_start)
+                    .map(|s| s.order),
                 PrimitiveKind::MonochromeSprite,
             ),
             (
-                self.subpixel_sprites_iter.peek().map(|s| s.order),
+                self.subpixel_sprites
+                    .get(self.subpixel_sprites_start)
+                    .map(|s| s.order),
                 PrimitiveKind::SubpixelSprite,
             ),
             (
-                self.polychrome_sprites_iter.peek().map(|s| s.order),
+                self.polychrome_sprites
+                    .get(self.polychrome_sprites_start)
+                    .map(|s| s.order),
                 PrimitiveKind::PolychromeSprite,
             ),
             (
@@ -698,20 +844,14 @@ impl<'a> Iterator for BatchIterator<'a> {
                 Some(PrimitiveBatch::Underlines(underlines_start..underlines_end))
             }
             PrimitiveKind::MonochromeSprite => {
-                let texture_id = self.monochrome_sprites_iter.peek().unwrap().tile.texture_id;
                 let sprites_start = self.monochrome_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.monochrome_sprites_iter.next();
-                while self
-                    .monochrome_sprites_iter
-                    .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
-                            && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
+                let texture_id = self.monochrome_sprites[sprites_start].tile.texture_id;
+                let sprites_end = sprite_batch_end(
+                    self.monochrome_sprites,
+                    sprites_start,
+                    |sprite| (sprite.order, sprite.tile.texture_id),
+                    |order| (order, batch_kind) < max_order_and_kind,
+                );
                 self.monochrome_sprites_start = sprites_end;
                 Some(PrimitiveBatch::MonochromeSprites {
                     texture_id,
@@ -719,20 +859,14 @@ impl<'a> Iterator for BatchIterator<'a> {
                 })
             }
             PrimitiveKind::SubpixelSprite => {
-                let texture_id = self.subpixel_sprites_iter.peek().unwrap().tile.texture_id;
                 let sprites_start = self.subpixel_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.subpixel_sprites_iter.next();
-                while self
-                    .subpixel_sprites_iter
-                    .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
-                            && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
+                let texture_id = self.subpixel_sprites[sprites_start].tile.texture_id;
+                let sprites_end = sprite_batch_end(
+                    self.subpixel_sprites,
+                    sprites_start,
+                    |sprite| (sprite.order, sprite.tile.texture_id),
+                    |order| (order, batch_kind) < max_order_and_kind,
+                );
                 self.subpixel_sprites_start = sprites_end;
                 Some(PrimitiveBatch::SubpixelSprites {
                     texture_id,
@@ -740,20 +874,14 @@ impl<'a> Iterator for BatchIterator<'a> {
                 })
             }
             PrimitiveKind::PolychromeSprite => {
-                let texture_id = self.polychrome_sprites_iter.peek().unwrap().tile.texture_id;
                 let sprites_start = self.polychrome_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.polychrome_sprites_iter.next();
-                while self
-                    .polychrome_sprites_iter
-                    .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
-                            && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
+                let texture_id = self.polychrome_sprites[sprites_start].tile.texture_id;
+                let sprites_end = sprite_batch_end(
+                    self.polychrome_sprites,
+                    sprites_start,
+                    |sprite| (sprite.order, sprite.tile.texture_id),
+                    |order| (order, batch_kind) < max_order_and_kind,
+                );
                 self.polychrome_sprites_start = sprites_end;
                 Some(PrimitiveBatch::PolychromeSprites {
                     texture_id,
@@ -792,6 +920,52 @@ impl<'a> Iterator for BatchIterator<'a> {
             }
         }
     }
+}
+
+/// Returns the end of the batch of sprites starting at `start`: the sprites
+/// that follow it, share its texture and satisfy `is_in_batch` by their order.
+///
+/// `sprites` must be sorted by order and then by texture index, as
+/// [`Scene::finish`] leaves them. Runs of sprites with the same order and
+/// texture, which is how glyphs come, are then skipped by binary search.
+#[cfg_attr(
+    all(
+        any(target_os = "linux", target_os = "freebsd"),
+        not(any(feature = "x11", feature = "wayland"))
+    ),
+    allow(dead_code)
+)]
+fn sprite_batch_end<T>(
+    sprites: &[T],
+    start: usize,
+    key: impl Fn(&T) -> (DrawOrder, AtlasTextureId),
+    is_in_batch: impl Fn(DrawOrder) -> bool,
+) -> usize {
+    let (_, texture_id) = key(&sprites[start]);
+    let mut end = start + 1;
+    loop {
+        let (last_order, last_texture_id) = key(&sprites[end - 1]);
+        end += sprites[end..].partition_point(|sprite| {
+            let (order, texture_id) = key(sprite);
+            (order, texture_id.index) == (last_order, last_texture_id.index)
+        });
+        match sprites.get(end).map(&key) {
+            Some((order, next_texture_id))
+                if is_in_batch(order) && next_texture_id == texture_id =>
+            {
+                end += 1
+            }
+            _ => break,
+        }
+    }
+    // One list only holds sprites of one kind of texture, so the sprites
+    // skipped by index above have the batch's texture.
+    debug_assert!(
+        sprites[start..end]
+            .iter()
+            .all(|sprite| key(sprite).1 == texture_id)
+    );
+    end
 }
 
 #[derive(Debug)]
@@ -1314,7 +1488,8 @@ impl From<PaintedPath> for Primitive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{point, size};
+    use crate::{AtlasTextureKind, TileId, point, size};
+    use rand::{Rng, SeedableRng, rngs::StdRng};
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -1346,6 +1521,300 @@ mod tests {
     fn batch_labels(scene: &mut Scene) -> Vec<String> {
         scene.finish();
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    fn texture(index: u32, kind: AtlasTextureKind) -> AtlasTile {
+        AtlasTile {
+            texture_id: AtlasTextureId { index, kind },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds::default(),
+        }
+    }
+
+    fn monochrome_sprite(x: f32, texture_index: u32) -> MonochromeSprite {
+        MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: texture(texture_index, AtlasTextureKind::Monochrome),
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    fn polychrome_sprite(x: f32, texture_index: u32) -> PolychromeSprite {
+        PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: texture(texture_index, AtlasTextureKind::Polychrome),
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            corner_radii: Corners::default(),
+        }
+    }
+
+    fn native_view(x: f32) -> PaintNativeView {
+        PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(1),
+            hitbox_id: HitboxId::placeholder(),
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            background: Hsla::default(),
+        }
+    }
+
+    /// Paints a random mix of overlapping primitives and layers: nested and
+    /// empty layers, clipped primitives, animated sprites and native views.
+    fn paint_randomly(scene: &mut Scene, rng: &mut StdRng, steps: usize) {
+        let mut depth = 0;
+        for _ in 0..steps {
+            let x = rng.random_range(0..12) as f32 * 4.;
+            match rng.random_range(0..24) {
+                0..4 if depth < 3 => {
+                    scene.push_layer();
+                    depth += 1;
+                }
+                4..9 if depth > 0 => {
+                    scene.pop_layer();
+                    depth -= 1;
+                }
+                9..12 => scene.insert_primitive(underline(x)),
+                12..18 => scene.insert_primitive(monochrome_sprite(x, rng.random_range(0..2))),
+                18..20 => scene.insert_primitive(polychrome_sprite(x, rng.random_range(0..2))),
+                20 => scene.insert_animated_sprite(
+                    monochrome_sprite(x, 0),
+                    SpriteAnimation::new(
+                        TimedTransformation::new(Duration::from_secs(1)),
+                        Point::default(),
+                        1.,
+                    ),
+                ),
+                21 => scene.insert_primitive(native_view(x)),
+                // Clipped away, so it leaves no trace in the scene.
+                22 => scene.insert_primitive(Quad {
+                    content_mask: ContentMask {
+                        bounds: square(x + 100.),
+                    },
+                    ..quad(x)
+                }),
+                _ => scene.insert_primitive(quad(x)),
+            }
+        }
+        for _ in 0..depth {
+            scene.pop_layer();
+        }
+    }
+
+    /// Everything of a scene that a renderer or the replay of a later frame reads.
+    fn contents(scene: &Scene) -> Vec<String> {
+        let operations = scene
+            .paint_operations
+            .iter()
+            .map(|operation| match operation {
+                PaintOperation::Primitive(primitive) => format!(
+                    "{:?} {:?} {:?}",
+                    primitive.kind(),
+                    primitive.bounds(),
+                    primitive.content_mask()
+                ),
+                PaintOperation::StartLayer(summary) => format!(
+                    "start layer {:?} {:?} {:?} {:?}",
+                    summary.bounds,
+                    summary.max_kind,
+                    summary.max_shared_kind,
+                    summary.unit_len()
+                ),
+                PaintOperation::EndLayer => "end layer".to_string(),
+            });
+        operations
+            .chain(scene.shadows.iter().map(|shadow| format!("{shadow:?}")))
+            .chain(scene.quads.iter().map(|quad| format!("{quad:?}")))
+            .chain(scene.underlines.iter().map(|line| format!("{line:?}")))
+            .chain(
+                scene
+                    .monochrome_sprites
+                    .iter()
+                    .map(|sprite| format!("{sprite:?}")),
+            )
+            .chain(
+                scene
+                    .polychrome_sprites
+                    .iter()
+                    .map(|sprite| format!("{sprite:?}")),
+            )
+            .chain(scene.native_views.iter().map(|view| format!("{view:?}")))
+            .chain(scene.animations.iter().map(|animation| {
+                format!("{:?} {:?}", animation.base_color, animation.sprite_index)
+            }))
+            .collect()
+    }
+
+    /// Replays a range as painting its operations one after the other would.
+    fn paint_operations_again(scene: &mut Scene, range: Range<usize>, prev_scene: &Scene) {
+        for operation in &prev_scene.paint_operations[range] {
+            match operation {
+                PaintOperation::Primitive(Primitive::MonochromeSprite(sprite))
+                    if sprite.animation != SpriteAnimationId::NONE =>
+                {
+                    let animation = prev_scene.animations[sprite.animation.0 as usize];
+                    scene.insert_animated_sprite(*sprite, animation);
+                }
+                PaintOperation::Primitive(primitive) => scene.insert_primitive(primitive.clone()),
+                PaintOperation::StartLayer(_) => scene.push_layer(),
+                PaintOperation::EndLayer => scene.pop_layer(),
+            }
+        }
+    }
+
+    #[test]
+    fn replaying_a_range_matches_painting_its_operations_again() {
+        let mut replayed_layers_as_units = 0;
+        for seed in 0..500 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut previous = Scene::default();
+            paint_randomly(&mut previous, &mut rng, 80);
+            previous.finish();
+
+            // What a cached view painted: a range that closes the layers it opens.
+            let mut depth = 0;
+            let mut boundaries = vec![0];
+            for (index, operation) in previous.paint_operations.iter().enumerate() {
+                match operation {
+                    PaintOperation::StartLayer(_) => depth += 1,
+                    PaintOperation::EndLayer => depth -= 1,
+                    PaintOperation::Primitive(_) => {}
+                }
+                if depth == 0 {
+                    boundaries.push(index + 1);
+                }
+            }
+            let start = boundaries[rng.random_range(0..boundaries.len())];
+            let end = boundaries[rng.random_range(0..boundaries.len())];
+            let range = start.min(end)..start.max(end);
+            let replays_in_layer = rng.random_bool(0.2);
+            if !replays_in_layer {
+                replayed_layers_as_units += previous.paint_operations[range.clone()]
+                    .iter()
+                    .filter(|operation| {
+                        matches!(operation, PaintOperation::StartLayer(summary)
+                            if summary.unit_len().is_some())
+                    })
+                    .count();
+            }
+
+            let paint = |replay: fn(&mut Scene, Range<usize>, &Scene)| {
+                let mut rng = StdRng::seed_from_u64(!seed);
+                let mut scene = Scene::default();
+                paint_randomly(&mut scene, &mut rng, 12);
+                if replays_in_layer {
+                    scene.push_layer();
+                }
+                replay(&mut scene, range.clone(), &previous);
+                if replays_in_layer {
+                    scene.pop_layer();
+                }
+                paint_randomly(&mut scene, &mut rng, 12);
+                scene
+            };
+            let mut replayed = paint(Scene::replay);
+            let mut expected = paint(paint_operations_again);
+            assert_eq!(contents(&replayed), contents(&expected), "seed {seed}");
+
+            // The next frame replays what this one replayed.
+            replayed.finish();
+            expected.finish();
+            assert_eq!(contents(&replayed), contents(&expected), "seed {seed}");
+            let mut replayed_again = Scene::default();
+            replayed_again.replay(0..replayed.len(), &replayed);
+            let mut expected_again = Scene::default();
+            paint_operations_again(&mut expected_again, 0..expected.len(), &expected);
+            assert_eq!(
+                contents(&replayed_again),
+                contents(&expected_again),
+                "seed {seed}"
+            );
+        }
+        assert!(replayed_layers_as_units > 500);
+    }
+
+    #[test]
+    fn batches_are_the_runs_of_one_kind_and_texture_in_drawing_order() {
+        for seed in 0..500 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut scene = Scene::default();
+            let steps = rng.random_range(0..160);
+            paint_randomly(&mut scene, &mut rng, steps);
+            scene.finish();
+
+            // Primitives are drawn by order, then kind, then as their list has them.
+            let mut primitives = Vec::new();
+            macro_rules! list {
+                ($list:ident, $kind:ident, $texture:expr) => {
+                    primitives.extend(scene.$list.iter().enumerate().map(|(index, primitive)| {
+                        let texture: fn(&_) -> Option<AtlasTextureId> = $texture;
+                        (
+                            primitive.order,
+                            PrimitiveKind::$kind,
+                            texture(primitive),
+                            index,
+                        )
+                    }))
+                };
+            }
+            list!(shadows, Shadow, |_: &Shadow| None);
+            list!(quads, Quad, |_: &Quad| None);
+            list!(underlines, Underline, |_: &Underline| None);
+            list!(
+                monochrome_sprites,
+                MonochromeSprite,
+                |sprite: &MonochromeSprite| { Some(sprite.tile.texture_id) }
+            );
+            list!(
+                polychrome_sprites,
+                PolychromeSprite,
+                |sprite: &PolychromeSprite| { Some(sprite.tile.texture_id) }
+            );
+            list!(native_views, NativeView, |_: &PaintNativeView| None);
+            primitives.sort_by_key(|&(order, kind, _, index)| (order, kind, index));
+
+            let mut expected = Vec::new();
+            let mut start = 0;
+            while let Some(&(_, kind, texture_id, first)) = primitives.get(start) {
+                let len = primitives[start..]
+                    .iter()
+                    .take_while(|primitive| (primitive.1, primitive.2) == (kind, texture_id))
+                    .count();
+                let range = first..first + len;
+                expected.push(format!(
+                    "{:?}",
+                    match (kind, texture_id) {
+                        (PrimitiveKind::Shadow, _) => PrimitiveBatch::Shadows(range),
+                        (PrimitiveKind::Quad, _) => PrimitiveBatch::Quads(range),
+                        (PrimitiveKind::Underline, _) => PrimitiveBatch::Underlines(range),
+                        (PrimitiveKind::MonochromeSprite, Some(texture_id)) => {
+                            PrimitiveBatch::MonochromeSprites { texture_id, range }
+                        }
+                        (PrimitiveKind::PolychromeSprite, Some(texture_id)) => {
+                            PrimitiveBatch::PolychromeSprites { texture_id, range }
+                        }
+                        (PrimitiveKind::NativeView, _) => PrimitiveBatch::NativeViews(range),
+                        _ => unreachable!(),
+                    }
+                ));
+                start += len;
+            }
+
+            let batches = scene
+                .batches()
+                .map(|batch| format!("{batch:?}"))
+                .collect::<Vec<_>>();
+            assert_eq!(batches, expected, "seed {seed}");
+        }
     }
 
     #[test]
