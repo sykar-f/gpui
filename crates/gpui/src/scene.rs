@@ -103,6 +103,10 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    /// What the paths and surfaces of `paint_operations` own, which keeps
+    /// the operations plain data.
+    painted_paths: Vec<PaintedPath>,
+    painted_surfaces: Vec<PaintSurface>,
     animations: Vec<SpriteAnimation>,
     sort_scratch: SortScratch,
 }
@@ -111,6 +115,8 @@ pub struct Scene {
 impl Scene {
     pub fn clear(&mut self) {
         self.paint_operations.clear();
+        self.painted_paths.clear();
+        self.painted_surfaces.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
@@ -231,10 +237,7 @@ impl Scene {
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
         for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
-            }
+            self.push_painted(index, order);
         }
     }
 
@@ -250,7 +253,7 @@ impl Scene {
             let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
                 continue;
             };
-            let primitive = primitive.clone();
+            let primitive = self.primitive(primitive);
             if primitive.kind() == PrimitiveKind::NativeView {
                 self.insert_layer_part(std::mem::take(&mut part));
                 self.insert_layer_part(vec![primitive]);
@@ -287,6 +290,11 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
+    ///
+    /// Inlined so that each caller that inserts one kind of primitive, as
+    /// every `insert_primitive::<T>` but `T = Primitive` does, gets a copy in
+    /// which the kind is known and the matches on it fold away.
+    #[inline(always)]
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
@@ -316,9 +324,62 @@ impl Scene {
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
             self.push_primitive_ref(&primitive, order);
         }
+        // What a path or a surface owns is kept aside, so that operations are
+        // plain data.
         self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+            .push(PaintOperation::Primitive(match primitive {
+                Primitive::Shadow(shadow) => PaintedPrimitive::Shadow(shadow),
+                Primitive::Quad(quad) => PaintedPrimitive::Quad(quad),
+                Primitive::Path(path) => {
+                    self.painted_paths.push(path);
+                    PaintedPrimitive::Path(self.painted_paths.len() - 1)
+                }
+                Primitive::Underline(underline) => PaintedPrimitive::Underline(underline),
+                Primitive::MonochromeSprite(sprite) => PaintedPrimitive::MonochromeSprite(sprite),
+                Primitive::SubpixelSprite(sprite) => PaintedPrimitive::SubpixelSprite(sprite),
+                Primitive::PolychromeSprite(sprite) => PaintedPrimitive::PolychromeSprite(sprite),
+                Primitive::Surface(surface) => {
+                    self.painted_surfaces.push(surface);
+                    PaintedPrimitive::Surface(self.painted_surfaces.len() - 1)
+                }
+                Primitive::NativeView(native_view) => PaintedPrimitive::NativeView(native_view),
+            }));
         true
+    }
+
+    /// Clones a primitive of this scene's paint operations out of it.
+    fn primitive(&self, primitive: &PaintedPrimitive) -> Primitive {
+        match *primitive {
+            PaintedPrimitive::Shadow(shadow) => Primitive::Shadow(shadow),
+            PaintedPrimitive::Quad(quad) => Primitive::Quad(quad),
+            PaintedPrimitive::Path(index) => Primitive::Path(self.painted_paths[index].clone()),
+            PaintedPrimitive::Underline(underline) => Primitive::Underline(underline),
+            PaintedPrimitive::MonochromeSprite(sprite) => Primitive::MonochromeSprite(sprite),
+            PaintedPrimitive::SubpixelSprite(sprite) => Primitive::SubpixelSprite(sprite),
+            PaintedPrimitive::PolychromeSprite(sprite) => Primitive::PolychromeSprite(sprite),
+            PaintedPrimitive::Surface(index) => {
+                Primitive::Surface(self.painted_surfaces[index].clone())
+            }
+            PaintedPrimitive::NativeView(native_view) => Primitive::NativeView(native_view),
+        }
+    }
+
+    /// Gives a primitive of `prev_scene`'s paint operations the side storage
+    /// of this scene.
+    fn adopt(&mut self, primitive: &mut PaintedPrimitive, prev_scene: &Scene) {
+        match primitive {
+            PaintedPrimitive::Path(index) => {
+                self.painted_paths
+                    .push(prev_scene.painted_paths[*index].clone());
+                *index = self.painted_paths.len() - 1;
+            }
+            PaintedPrimitive::Surface(index) => {
+                self.painted_surfaces
+                    .push(prev_scene.painted_surfaces[*index].clone());
+                *index = self.painted_surfaces.len() - 1;
+            }
+            _ => {}
+        }
     }
 
     fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
@@ -352,7 +413,49 @@ impl Scene {
         }
     }
 
+    /// Like [`Self::push_primitive`], copying the primitive straight from
+    /// `paint_operations[index]`.
+    #[inline(always)]
+    fn push_painted(&mut self, index: usize, order: DrawOrder) {
+        let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
+            return;
+        };
+        match primitive {
+            PaintedPrimitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
+            PaintedPrimitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
+            PaintedPrimitive::Path(index) => self.paths.push(PaintedPath {
+                order,
+                ..self.painted_paths[*index].clone()
+            }),
+            PaintedPrimitive::Underline(underline) => self.underlines.push(Underline {
+                order,
+                ..*underline
+            }),
+            PaintedPrimitive::MonochromeSprite(sprite) => self
+                .monochrome_sprites
+                .push(MonochromeSprite { order, ..*sprite }),
+            PaintedPrimitive::SubpixelSprite(sprite) => self
+                .subpixel_sprites
+                .push(SubpixelSprite { order, ..*sprite }),
+            PaintedPrimitive::PolychromeSprite(sprite) => self
+                .polychrome_sprites
+                .push(PolychromeSprite { order, ..*sprite }),
+            PaintedPrimitive::Surface(index) => self.surfaces.push(PaintSurface {
+                order,
+                ..self.painted_surfaces[*index].clone()
+            }),
+            PaintedPrimitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
+                order,
+                ..*native_view
+            }),
+        }
+    }
+
     /// Like [`Self::push_primitive`], copying the primitive straight from where it is.
+    ///
+    /// Inlined, as is what [`Self::try_insert_primitive`] reads of the primitive,
+    /// so that the primitive's kind stays known where that is inlined.
+    #[inline(always)]
     fn push_primitive_ref(&mut self, primitive: &Primitive, order: DrawOrder) {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
@@ -393,13 +496,13 @@ impl Scene {
             match operation {
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
-                    if let Primitive::MonochromeSprite(sprite) = primitive
+                    if let PaintedPrimitive::MonochromeSprite(sprite) = primitive
                         && let Some(animation) =
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
                         self.insert_animated_sprite(*sprite, *animation);
                     } else {
-                        self.insert_primitive(primitive.clone());
+                        self.insert_primitive(prev_scene.primitive(primitive));
                     }
                 }
                 PaintOperation::StartLayer(summary) => {
@@ -409,7 +512,11 @@ impl Scene {
                         && self.layer_stack.is_empty()
                         && let Some(PaintOperation::EndLayer) = operations.get(index + len)
                     {
-                        self.replay_layer(summary, &operations[index - 1..=index + len]);
+                        self.replay_layer(
+                            summary,
+                            &operations[index - 1..=index + len],
+                            prev_scene,
+                        );
                         index += len + 1;
                     } else {
                         self.push_layer();
@@ -420,26 +527,39 @@ impl Scene {
         }
     }
 
-    /// Inserts a closed layer of another scene, from its `StartLayer` to its
+    /// Inserts a closed layer of `prev_scene`, from its `StartLayer` to its
     /// `EndLayer`, as painting its primitives again in a layer would.
     ///
     /// Each primitive was kept when it was painted, so it would be kept again
     /// and the layer would end up with the same summary; inserting the layer
     /// is then all that is left to do.
-    fn replay_layer(&mut self, summary: &LayerSummary, operations: &[PaintOperation]) {
+    fn replay_layer(
+        &mut self,
+        summary: &LayerSummary,
+        operations: &[PaintOperation],
+        prev_scene: &Scene,
+    ) {
         debug_assert!(self.layer_stack.is_empty() && self.layers.is_empty());
+        let start = self.paint_operations.len();
+        // Operations are plain data, so this is one copy.
         self.paint_operations.extend_from_slice(operations);
-        let primitives = &operations[1..operations.len() - 1];
+        let primitives = start + 1..self.paint_operations.len() - 1;
         if primitives.is_empty() {
             return;
         }
         let order =
             self.primitive_bounds
                 .insert(summary.bounds, summary.max_kind, summary.max_shared_kind);
-        for operation in primitives {
-            if let PaintOperation::Primitive(primitive) = operation {
-                self.push_primitive_ref(primitive, order);
+        for index in primitives {
+            if let PaintOperation::Primitive(
+                primitive @ (PaintedPrimitive::Path(_) | PaintedPrimitive::Surface(_)),
+            ) = &self.paint_operations[index]
+            {
+                let mut primitive = *primitive;
+                self.adopt(&mut primitive, prev_scene);
+                self.paint_operations[index] = PaintOperation::Primitive(primitive);
             }
+            self.push_painted(index, order);
         }
     }
 
@@ -494,7 +614,7 @@ impl Scene {
         }
         let mut first_painted: Vec<(NativeViewId, HitboxId)> = Vec::new();
         for operation in &self.paint_operations {
-            if let PaintOperation::Primitive(Primitive::NativeView(native_view)) = operation
+            if let PaintOperation::Primitive(PaintedPrimitive::NativeView(native_view)) = operation
                 && !first_painted.iter().any(|(id, _)| *id == native_view.id)
             {
                 first_painted.push((native_view.id, native_view.hitbox_id));
@@ -685,11 +805,32 @@ impl PrimitiveKind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) enum PaintOperation {
-    Primitive(Primitive),
+    Primitive(PaintedPrimitive),
     StartLayer(LayerSummary),
     EndLayer,
+}
+
+/// A primitive as [`Scene::paint_operations`] holds it.
+///
+/// Paths and surfaces own resources, so the scene keeps them aside and they
+/// are referred to by index. That keeps operations plain data: a later frame
+/// that replays them copies them as bytes, and they are cleared without being
+/// visited one by one.
+#[derive(Clone, Copy)]
+pub(crate) enum PaintedPrimitive {
+    Shadow(Shadow),
+    Quad(Quad),
+    /// An index into [`Scene::painted_paths`].
+    Path(usize),
+    Underline(Underline),
+    MonochromeSprite(MonochromeSprite),
+    SubpixelSprite(SubpixelSprite),
+    PolychromeSprite(PolychromeSprite),
+    /// An index into [`Scene::painted_surfaces`].
+    Surface(usize),
+    NativeView(PaintNativeView),
 }
 
 #[derive(Clone)]
@@ -708,6 +849,7 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    #[inline(always)]
     pub(crate) fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
@@ -722,6 +864,7 @@ impl Primitive {
         }
     }
 
+    #[inline(always)]
     pub fn bounds(&self) -> &Bounds<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.bounds,
@@ -736,6 +879,7 @@ impl Primitive {
         }
     }
 
+    #[inline(always)]
     fn transformation(&self) -> TransformationMatrix {
         match self {
             Primitive::MonochromeSprite(sprite) => sprite.transformation,
@@ -744,12 +888,14 @@ impl Primitive {
         }
     }
 
+    #[inline(always)]
     fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
         self.transformation()
             .transform_bounds(*self.bounds())
             .intersect(&self.content_mask().bounds)
     }
 
+    #[inline(always)]
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.content_mask,
@@ -1630,6 +1776,27 @@ mod tests {
         }
     }
 
+    /// A triangle as wide as [`square`], filled on its own tiles.
+    fn path(x: f32) -> PaintedPath {
+        let mut builder = crate::PathBuilder::fill();
+        builder.move_to(crate::point(crate::px(x), crate::px(0.)));
+        builder.line_to(crate::point(crate::px(x + 10.), crate::px(0.)));
+        builder.line_to(crate::point(crate::px(x + 10.), crate::px(10.)));
+        builder.close();
+        let content_mask = ContentMask {
+            bounds: Bounds {
+                origin: crate::point(crate::px(0.), crate::px(0.)),
+                size: crate::size(crate::px(100.), crate::px(100.)),
+            },
+        };
+        PaintedPath::new(
+            builder.build().unwrap(),
+            1.,
+            content_mask,
+            Hsla::default().into(),
+        )
+    }
+
     fn native_view(x: f32) -> PaintNativeView {
         PaintNativeView {
             order: 0,
@@ -1647,7 +1814,7 @@ mod tests {
         let mut depth = 0;
         for _ in 0..steps {
             let x = rng.random_range(0..12) as f32 * 4.;
-            match rng.random_range(0..24) {
+            match rng.random_range(0..26) {
                 0..4 if depth < 3 => {
                     scene.push_layer();
                     depth += 1;
@@ -1668,6 +1835,7 @@ mod tests {
                     ),
                 ),
                 21 => scene.insert_primitive(native_view(x)),
+                23 => scene.insert_primitive(path(x)),
                 // Clipped away, so it leaves no trace in the scene.
                 22 => scene.insert_primitive(Quad {
                     content_mask: ContentMask {
@@ -1689,12 +1857,15 @@ mod tests {
             .paint_operations
             .iter()
             .map(|operation| match operation {
-                PaintOperation::Primitive(primitive) => format!(
-                    "{:?} {:?} {:?}",
-                    primitive.kind(),
-                    primitive.bounds(),
-                    primitive.content_mask()
-                ),
+                PaintOperation::Primitive(primitive) => {
+                    let primitive = scene.primitive(primitive);
+                    format!(
+                        "{:?} {:?} {:?}",
+                        primitive.kind(),
+                        primitive.bounds(),
+                        primitive.content_mask()
+                    )
+                }
                 PaintOperation::StartLayer(summary) => format!(
                     "start layer {:?} {:?} {:?} {:?}",
                     summary.bounds,
@@ -1707,6 +1878,15 @@ mod tests {
         operations
             .chain(scene.shadows.iter().map(|shadow| format!("{shadow:?}")))
             .chain(scene.quads.iter().map(|quad| format!("{quad:?}")))
+            .chain(scene.paths.iter().map(|path| {
+                format!(
+                    "path {:?} {:?} {:?} {:?}",
+                    path.order,
+                    path.bounds,
+                    path.paint,
+                    path.tiles.tiles()
+                )
+            }))
             .chain(scene.underlines.iter().map(|line| format!("{line:?}")))
             .chain(
                 scene
@@ -1731,13 +1911,15 @@ mod tests {
     fn paint_operations_again(scene: &mut Scene, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
-                PaintOperation::Primitive(Primitive::MonochromeSprite(sprite))
+                PaintOperation::Primitive(PaintedPrimitive::MonochromeSprite(sprite))
                     if sprite.animation != SpriteAnimationId::NONE =>
                 {
                     let animation = prev_scene.animations[sprite.animation.0 as usize];
                     scene.insert_animated_sprite(*sprite, animation);
                 }
-                PaintOperation::Primitive(primitive) => scene.insert_primitive(primitive.clone()),
+                PaintOperation::Primitive(primitive) => {
+                    scene.insert_primitive(prev_scene.primitive(primitive))
+                }
                 PaintOperation::StartLayer(_) => scene.push_layer(),
                 PaintOperation::EndLayer => scene.pop_layer(),
             }
@@ -1873,6 +2055,7 @@ mod tests {
             }
             list!(shadows, Shadow, |_: &Shadow| None);
             list!(quads, Quad, |_: &Quad| None);
+            list!(paths, Path, |_: &PaintedPath| None);
             list!(underlines, Underline, |_: &Underline| None);
             list!(
                 monochrome_sprites,
@@ -1900,6 +2083,7 @@ mod tests {
                     match (kind, texture_id) {
                         (PrimitiveKind::Shadow, _) => PrimitiveBatch::Shadows(range),
                         (PrimitiveKind::Quad, _) => PrimitiveBatch::Quads(range),
+                        (PrimitiveKind::Path, _) => PrimitiveBatch::Paths(range),
                         (PrimitiveKind::Underline, _) => PrimitiveBatch::Underlines(range),
                         (PrimitiveKind::MonochromeSprite, Some(texture_id)) => {
                             PrimitiveBatch::MonochromeSprites { texture_id, range }
