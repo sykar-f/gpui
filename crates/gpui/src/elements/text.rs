@@ -15,7 +15,7 @@ use std::{
     mem,
     ops::{Deref, DerefMut, Range},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 /// An [`Element`] that renders text.
@@ -578,8 +578,28 @@ impl Element for StyledText {
 }
 
 /// The Layout for TextElement. This can be used to map indices to pixels and vice versa.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct TextLayout(Rc<RefCell<Option<TextLayoutInner>>>);
+
+thread_local! {
+    /// Layouts left by dropped measures that nothing else held. A text element makes a
+    /// layout every frame, and takes one from here rather than allocating it.
+    static UNUSED_LAYOUTS: RefCell<Vec<Rc<RefCell<Option<TextLayoutInner>>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// How many unused layouts are kept, per thread.
+const MAX_UNUSED_LAYOUTS: usize = 256;
+
+impl Default for TextLayout {
+    fn default() -> Self {
+        let unused = UNUSED_LAYOUTS
+            .try_with(|layouts| layouts.borrow_mut().pop())
+            .ok()
+            .flatten();
+        Self(unused.unwrap_or_default())
+    }
+}
 
 #[derive(Clone, Copy)]
 enum TextPaintPass {
@@ -602,13 +622,32 @@ struct TextLayoutInner {
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    runs: Vec<TextRun>,
+    /// `None` for a single run in `text_style`, which is then only built to measure.
+    runs: Option<Vec<TextRun>>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
     scale_factor: f32,
     font_generation: usize,
     element_state: TextLayout,
+}
+
+impl Drop for TextMeasure {
+    fn drop(&mut self) {
+        let layout = &self.element_state.0;
+        if Rc::strong_count(layout) != 1 || Rc::weak_count(layout) != 0 {
+            return;
+        }
+        drop(layout.borrow_mut().take());
+        UNUSED_LAYOUTS
+            .try_with(|layouts| {
+                let mut layouts = layouts.borrow_mut();
+                if layouts.len() < MAX_UNUSED_LAYOUTS {
+                    layouts.push(layout.clone());
+                }
+            })
+            .ok();
+    }
 }
 
 impl TextMeasure {
@@ -707,6 +746,14 @@ impl TextMeasure {
             return size;
         }
 
+        let default_run;
+        let runs = match runs {
+            Some(runs) => runs.as_slice(),
+            None => {
+                default_run = [text_style.to_run(text.len())];
+                &default_run
+            }
+        };
         let (text, runs) = if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
@@ -719,12 +766,12 @@ impl TextMeasure {
                     wrap_width,
                     max_lines,
                     &truncation_affix,
-                    &runs,
+                    runs,
                     truncate_from,
                 )
             } else if let Some(unclipped) = window
                 .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
+                .shape_text(text.clone(), font_size, runs, None, None)
                 .log_err()
                 && unclipped
                     .iter()
@@ -736,18 +783,18 @@ impl TextMeasure {
                 // whenever the honestly-shaped text fits; the shaping result
                 // comes from the line layout cache when the same text was
                 // already measured untruncated this frame.
-                (text.clone(), Cow::Borrowed(runs.as_slice()))
+                (text.clone(), Cow::Borrowed(runs))
             } else {
                 line_wrapper.truncate_line(
                     text.clone(),
                     truncate_width,
                     &truncation_affix,
-                    &runs,
+                    runs,
                     truncate_from,
                 )
             }
         } else {
-            (text.clone(), Cow::Borrowed(runs.as_slice()))
+            (text.clone(), Cow::Borrowed(runs))
         };
         let len = text.len();
 
@@ -816,8 +863,9 @@ impl TextLayout {
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
+        static DEFAULT_STYLE: LazyLock<crate::Style> = LazyLock::new(crate::Style::default);
         window.request_keyed_measure(
-            &crate::Style::default(),
+            &DEFAULT_STYLE,
             self.measurement(text, runs, window),
             TextMeasure::reuse_measurement,
             TextMeasure::measure,
@@ -838,11 +886,6 @@ impl TextLayout {
                 .to_pixels(font_size.into(), window.rem_size()),
         );
 
-        let runs = if let Some(runs) = runs {
-            runs
-        } else {
-            vec![text_style.to_run(text.len())]
-        };
         TextMeasure {
             text,
             runs,
@@ -898,13 +941,13 @@ impl TextLayout {
 
         let line_height = element_state.line_height;
         let mut line_origin = bounds.origin;
-        let text_style = window.text_style();
+        let text_align = window.text_align();
         for line in &element_state.lines {
             if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
                 line.paint_background(
                     line_origin,
                     line_height,
-                    text_style.text_align,
+                    text_align,
                     Some(bounds),
                     window,
                     cx,
@@ -915,7 +958,7 @@ impl TextLayout {
                 line.paint(
                     line_origin,
                     line_height,
-                    text_style.text_align,
+                    text_align,
                     Some(bounds),
                     window,
                     cx,
@@ -1446,6 +1489,129 @@ mod tests {
             let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
             assert!(!changed.reuse_measurement(&mut next));
         });
+    }
+
+    #[crate::test]
+    fn default_run_measures_like_the_explicit_run(cx: &mut crate::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let text = SharedString::from("Several words that wrap in a narrow parent");
+            let narrow = Size {
+                width: crate::AvailableSpace::Definite(crate::px(60.)),
+                height: crate::AvailableSpace::MaxContent,
+            };
+            let default_layout = TextLayout::default();
+            let mut default_measure = default_layout.measurement(text.clone(), None, window);
+            let explicit_layout = TextLayout::default();
+            let explicit_run = vec![window.text_style().to_run(text.len())];
+            let explicit_measure =
+                explicit_layout.measurement(text.clone(), Some(explicit_run), window);
+            assert_eq!(
+                default_measure.measure(Size::default(), narrow, true, window, cx),
+                explicit_measure.measure(Size::default(), narrow, true, window, cx)
+            );
+            assert_eq!(
+                default_layout.wrapped_text(),
+                explicit_layout.wrapped_text()
+            );
+            for (default_line, explicit_line) in default_layout
+                .line_layouts()
+                .iter()
+                .zip(explicit_layout.line_layouts().iter())
+            {
+                assert!(Arc::ptr_eq(default_line, explicit_line));
+            }
+
+            // The default run follows the text style, so a measure in another style
+            // doesn't take over the lines.
+            window.text_style_stack.push(crate::TextStyleRefinement {
+                color: Some(crate::red()),
+                ..Default::default()
+            });
+            let mut recolored = TextLayout::default().measurement(text.clone(), None, window);
+            window.text_style_stack.pop();
+            assert!(!recolored.reuse_measurement(&mut default_measure));
+            let mut same = TextLayout::default().measurement(text, None, window);
+            assert!(same.reuse_measurement(&mut default_measure));
+        });
+    }
+
+    #[crate::test]
+    fn dropped_measures_leave_their_layouts_to_new_text(cx: &mut crate::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let space = Size {
+                width: crate::AvailableSpace::MaxContent,
+                height: crate::AvailableSpace::MaxContent,
+            };
+            let measured = |layout: &TextLayout, window: &mut Window, cx: &mut App| {
+                let measure = layout.measurement("abc".into(), None, window);
+                measure.measure(Size::default(), space, true, window, cx);
+                assert!(layout.0.borrow().is_some());
+                measure
+            };
+
+            // A layout only its measure holds is emptied and given to the next text.
+            let layout = TextLayout::default();
+            let measure = measured(&layout, window, cx);
+            let address = Rc::as_ptr(&layout.0);
+            drop(layout);
+            drop(measure);
+            let next = TextLayout::default();
+            assert_eq!(Rc::as_ptr(&next.0), address);
+            assert!(next.0.borrow().is_none());
+
+            // A layout that is still held keeps its lines to itself.
+            let measure = measured(&next, window, cx);
+            let kept = next.clone();
+            drop(next);
+            drop(measure);
+            assert!(kept.0.borrow().is_some());
+            let other = TextLayout::default();
+            assert!(!Rc::ptr_eq(&other.0, &kept.0));
+            assert!(other.0.borrow().is_none());
+        });
+    }
+
+    #[crate::test]
+    fn text_align_matches_the_text_style(cx: &mut crate::TestAppContext) {
+        use crate::{TextAlign, TextStyleRefinement};
+        let cx = cx.add_empty_window();
+        let check = |window: &mut Window| {
+            assert_eq!(window.text_align(), window.text_style().text_align);
+            let refinement = |text_align| {
+                Some(TextStyleRefinement {
+                    text_align,
+                    font_size: Some(crate::px(20.).into()),
+                    ..Default::default()
+                })
+            };
+            for outer in [None, Some(TextAlign::Right)] {
+                for middle in [None, Some(TextAlign::Center), Some(TextAlign::Left)] {
+                    for inner in [None, Some(TextAlign::Right)] {
+                        window.with_text_style(refinement(outer), |window| {
+                            window.with_text_style(refinement(middle), |window| {
+                                window.with_text_style(refinement(inner), |window| {
+                                    assert_eq!(
+                                        window.text_align(),
+                                        window.text_style().text_align,
+                                        "{outer:?} {middle:?} {inner:?}"
+                                    );
+                                })
+                            })
+                        });
+                    }
+                }
+            }
+        };
+        cx.draw(
+            Point::default(),
+            Size {
+                width: crate::AvailableSpace::Definite(crate::px(100.)),
+                height: crate::AvailableSpace::Definite(crate::px(100.)),
+            },
+            |_, _| crate::canvas(|_, _, _| {}, move |_, _, window, _| check(window)),
+        );
     }
 
     #[test]

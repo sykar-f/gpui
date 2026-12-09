@@ -111,16 +111,19 @@ impl ShapedLine {
         align: TextAlign,
         align_width: Option<Pixels>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> Result<()> {
-        self.paint_with_underline_handler(
+        paint_line(
             origin,
+            &self.layout,
             line_height,
             align,
             align_width,
+            &self.decoration_runs,
+            &[],
             window,
-            cx,
-            |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            false,
         )
     }
 
@@ -151,6 +154,7 @@ impl ShapedLine {
             &[],
             window,
             &mut paint_underline,
+            true,
         )
     }
 
@@ -405,6 +409,7 @@ impl LineLayout {
             &[],
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            false,
         )
     }
 
@@ -481,6 +486,7 @@ impl WrappedLine {
             &self.wrap_boundaries,
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            false,
         )?;
 
         Ok(())
@@ -519,6 +525,10 @@ impl WrappedLine {
     }
 }
 
+/// Paints a line's glyphs, underlines and strikethroughs.
+///
+/// `reports_underlines` is set when `paint_underline` must see every underline, even one
+/// that would be clipped away; otherwise a line out of the content mask isn't walked.
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -535,7 +545,19 @@ fn paint_line(
         &UnderlineStyle,
         &mut Window,
     ),
+    reports_underlines: bool,
 ) -> Result<()> {
+    if line_outside_content_mask(
+        origin,
+        layout,
+        line_height,
+        decoration_runs,
+        wrap_boundaries,
+        reports_underlines,
+        window,
+    ) {
+        return Ok(());
+    }
     window.paint_layer(|window| {
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
@@ -784,6 +806,73 @@ fn paint_line(
     })
 }
 
+/// Whether nothing `paint_line` or `paint_line_background` paints for this line can reach the
+/// content mask, so the line needn't be walked.
+///
+/// Only the vertical extent is tested, which is what scrolling moves out of view. It covers
+/// every row of a wrapped line, the font bounding box each glyph is tested with, the
+/// backgrounds, underlines (wavy ones are three strokes tall) and strikethroughs, padded for
+/// the rounding to device pixels done when they are painted.
+fn line_outside_content_mask(
+    origin: Point<Pixels>,
+    layout: &LineLayout,
+    line_height: Pixels,
+    decoration_runs: &[DecorationRun],
+    wrap_boundaries: &[WrapBoundary],
+    reports_underlines: bool,
+    window: &Window,
+) -> bool {
+    #[cfg(test)]
+    if tests::CULLING_DISABLED.get() {
+        return false;
+    }
+    if line_height < px(0.) {
+        return false;
+    }
+    let mask = window.content_mask().bounds;
+    let rows = wrap_boundaries.len() as f32 + 1.;
+    let rows_bottom = origin.y + line_height * rows;
+    // Rows that reach the mask are painted; the rest is only needed for the rows that don't.
+    if !(rows_bottom <= mask.top() || origin.y >= mask.bottom()) {
+        return false;
+    }
+
+    // Offsets from the top of a row.
+    let mut top = px(0.);
+    let mut bottom = line_height;
+    let text_system = window.text_system();
+    for run in &layout.runs {
+        let glyph_height = text_system
+            .bounding_box(run.font_id, layout.font_size)
+            .size
+            .height;
+        bottom = bottom.max(glyph_height);
+    }
+    let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
+    let underline_y = underline_y_offset(line_height, layout.ascent, layout.descent);
+    let strikethrough_y = ((layout.ascent * 0.5) + padding_top + layout.ascent) * 0.5;
+    for run in decoration_runs {
+        if let Some(underline) = &run.underline {
+            if reports_underlines {
+                return false;
+            }
+            let extent = underline.thickness.abs() * 3.;
+            top = top.min(underline_y - extent);
+            bottom = bottom.max(underline_y + extent);
+        }
+        if let Some(strikethrough) = &run.strikethrough {
+            let extent = strikethrough.thickness.abs();
+            top = top.min(strikethrough_y - extent);
+            bottom = bottom.max(strikethrough_y + extent);
+        }
+    }
+
+    let padding = px(2.) + px(4. / window.scale_factor());
+    let line_top = origin.y + top - padding;
+    let line_bottom = origin.y + line_height * (rows - 1.) + bottom + padding;
+    line_bottom <= mask.top() || line_top >= mask.bottom()
+}
+
 /// Painting backgrounds walks every glyph and opens a layer, so callers skip it when there's
 /// nothing to paint.
 fn has_background(decoration_runs: &[DecorationRun]) -> bool {
@@ -802,6 +891,17 @@ fn paint_line_background(
     wrap_boundaries: &[WrapBoundary],
     window: &mut Window,
 ) -> Result<()> {
+    if line_outside_content_mask(
+        origin,
+        layout,
+        line_height,
+        decoration_runs,
+        wrap_boundaries,
+        false,
+        window,
+    ) {
+        return Ok(());
+    }
     window.paint_layer(|window| {
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
@@ -967,7 +1067,229 @@ mod tests {
         AppContext as _, Context, FontId, GlyphId, IntoElement, Render, ShapedGlyph, ShapedGlyphs,
         ShapedRun, Styled, TestAppContext, TextRun, Underline, canvas, font, hsla,
     };
-    use std::rc::Rc;
+    use std::{cell::Cell, rc::Rc};
+
+    thread_local! {
+        /// Makes `line_outside_content_mask` keep every line, to compare against.
+        pub(super) static CULLING_DISABLED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The primitives a paint left in the scene, and how many layers it opened.
+    fn painted_primitives(
+        window: &mut Window,
+        culling: bool,
+        mask: Bounds<Pixels>,
+        paint: &mut dyn FnMut(&mut Window),
+    ) -> (String, usize) {
+        window.next_frame.scene.clear();
+        CULLING_DISABLED.set(!culling);
+        window.with_content_mask(Some(crate::ContentMask { bounds: mask }), |window| {
+            paint(window)
+        });
+        CULLING_DISABLED.set(false);
+        let scene = &window.next_frame.scene;
+        let primitives = format!(
+            "{:?} {:?} {:?} {:?} {:?}",
+            scene.quads,
+            scene.underlines,
+            scene.monochrome_sprites,
+            scene.subpixel_sprites,
+            scene.polychrome_sprites
+        );
+        let layers = scene
+            .paint_operations
+            .iter()
+            .filter(|operation| matches!(operation, crate::scene::PaintOperation::StartLayer(_)))
+            .count();
+        (primitives, layers)
+    }
+
+    #[test]
+    fn test_lines_out_of_the_content_mask_paint_the_same() {
+        // Unlike the default test text system, this one rasterizes glyphs into sprites.
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
+        );
+        test_underline_handler_at_scales(&mut cx, |window, cx| {
+            let wavy = UnderlineStyle {
+                thickness: px(5.),
+                color: Some(hsla(0., 1., 0.5, 1.)),
+                wavy: true,
+            };
+            let decorations = [
+                DecorationRun {
+                    len: 3,
+                    color: hsla(0.3, 1., 0.5, 1.),
+                    background_color: Some(hsla(0.6, 1., 0.5, 1.)),
+                    underline: Some(wavy),
+                    strikethrough: None,
+                },
+                DecorationRun {
+                    len: 3,
+                    color: black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: Some(StrikethroughStyle {
+                        thickness: px(3.),
+                        color: Some(hsla(0.1, 1., 0.5, 1.)),
+                    }),
+                },
+                DecorationRun {
+                    len: 2,
+                    color: black(),
+                    background_color: Some(black()),
+                    underline: Some(UnderlineStyle {
+                        wavy: false,
+                        thickness: px(1.),
+                        ..wavy
+                    }),
+                    strikethrough: None,
+                },
+            ];
+            let line = underline_test_line("abcdefgh", &decorations, false, window);
+            let wrapped = WrappedLine {
+                layout: Arc::new(WrappedLineLayout {
+                    unwrapped_layout: line.layout.clone(),
+                    wrap_boundaries: SmallVec::from_vec(vec![
+                        WrapBoundary {
+                            run_ix: 0,
+                            glyph_ix: 3,
+                        },
+                        WrapBoundary {
+                            run_ix: 0,
+                            glyph_ix: 6,
+                        },
+                    ]),
+                    wrap_width: Some(px(24.)),
+                }),
+                text: line.text.clone(),
+                decoration_runs: decorations.to_vec(),
+            };
+            let plain = underline_test_line("abcdefgh", &[], false, window);
+
+            // A line height below the font's bounding box and thick underlines put what is
+            // painted beyond the rows.
+            let line_height = px(10.);
+            let mask = Bounds {
+                origin: point(px(5.), px(100.)),
+                size: size(px(50.), px(40.)),
+            };
+            type Paint<'a> = dyn Fn(Point<Pixels>, &mut Window, &mut App) + 'a;
+            let paints: [(&str, Box<Paint<'_>>); 6] = [
+                (
+                    "line",
+                    Box::new(|origin, window, cx| {
+                        line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                            .unwrap()
+                    }),
+                ),
+                (
+                    "plain line",
+                    Box::new(|origin, window, cx| {
+                        plain
+                            .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                            .unwrap()
+                    }),
+                ),
+                (
+                    "line background",
+                    Box::new(|origin, window, cx| {
+                        line.paint_background(
+                            origin,
+                            line_height,
+                            TextAlign::Right,
+                            Some(px(80.)),
+                            window,
+                            cx,
+                        )
+                        .unwrap()
+                    }),
+                ),
+                (
+                    "wrapped line",
+                    Box::new(|origin, window, cx| {
+                        wrapped
+                            .paint(origin, line_height, TextAlign::Center, None, window, cx)
+                            .unwrap()
+                    }),
+                ),
+                (
+                    "wrapped background",
+                    Box::new(|origin, window, cx| {
+                        wrapped
+                            .paint_background(
+                                origin,
+                                line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            )
+                            .unwrap()
+                    }),
+                ),
+                (
+                    "layout",
+                    Box::new(|origin, window, cx| {
+                        line.layout
+                            .paint(
+                                origin,
+                                line_height,
+                                TextAlign::Left,
+                                None,
+                                &decorations,
+                                window,
+                                cx,
+                            )
+                            .unwrap()
+                    }),
+                ),
+            ];
+            let nothing = painted_primitives(window, false, mask, &mut |_| {}).0;
+            for (name, paint) in &paints {
+                let mut painted_rows = 0;
+                let mut culled_rows = 0;
+                let mut y = 40.;
+                while y < 160. {
+                    let origin = point(px(7.25), px(y));
+                    let mut paint = |window: &mut Window| paint(origin, window, cx);
+                    let (culled, culled_layers) =
+                        painted_primitives(window, true, mask, &mut paint);
+                    let (unculled, unculled_layers) =
+                        painted_primitives(window, false, mask, &mut paint);
+                    assert_eq!(culled, unculled, "{name} at y = {y}");
+                    if culled_layers < unculled_layers {
+                        culled_rows += 1;
+                    }
+                    if unculled != nothing {
+                        painted_rows += 1;
+                    }
+                    y += 0.75;
+                }
+                assert!(painted_rows > 0, "{name} never painted");
+                assert!(culled_rows > 0, "{name} never culled");
+            }
+
+            // A handler is shown underlines that would be clipped away.
+            let mut strokes = 0;
+            let (_, layers) = painted_primitives(window, true, mask, &mut |window| {
+                line.paint_with_underline_handler(
+                    point(px(0.), px(-500.)),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                    |_, _, _, _, _| strokes += 1,
+                )
+                .unwrap()
+            });
+            assert_eq!((strokes, layers), (2, 1));
+        });
+        cx.quit();
+    }
 
     /// Helper: build a ShapedLine from glyph descriptors without the platform text system.
     /// Each glyph is described as (byte_index, x_position).
@@ -1293,6 +1615,7 @@ mod tests {
                         strokes.push((range, origin, width, *style));
                         window.paint_underline(origin, width, style);
                     },
+                    true,
                 )
                 .unwrap();
                 let (start, width) = if zero_advance {
