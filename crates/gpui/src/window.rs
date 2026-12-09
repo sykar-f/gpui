@@ -1465,6 +1465,31 @@ pub(crate) struct GlyphPaintContext {
     dilation: Option<(Hsla, u8)>,
 }
 
+impl GlyphPaintContext {
+    pub(crate) fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+}
+
+/// A glyph placed on the x axis, ready to be painted at any y; see [`Window::place_glyph`].
+#[derive(Clone, Debug)]
+pub(crate) struct PlacedGlyph {
+    params: RenderGlyphParams,
+    integer_x: ScaledPixels,
+    color: Hsla,
+    resolved: Option<(Bounds<DevicePixels>, Option<AtlasTile>)>,
+}
+
+/// Splits a glyph's scaled coordinate into the integer device pixel and the subpixel variant it
+/// is rasterized at, out of `variants` per pixel.
+fn quantize_glyph_axis(scaled: f32, variants: u8) -> (f32, u8) {
+    let quantized = round_half_toward_zero(scaled * variants as f32) / variants as f32;
+    (
+        quantized.trunc(),
+        (quantized.fract() * variants as f32) as u8,
+    )
+}
+
 /// Foreground-only cache for glyph raster bounds and atlas tiles.
 ///
 /// Every entry in the cache is valid; the window clears it on scale-factor
@@ -1538,6 +1563,7 @@ pub struct Window {
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
+    pub(crate) line_glyph_cache: crate::text_system::LineGlyphCache,
     path_tiles_cache: PathTilesCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2753,6 +2779,7 @@ impl Window {
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
+            line_glyph_cache: Default::default(),
             path_tiles_cache: PathTilesCache::default(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -4262,9 +4289,11 @@ impl Window {
                 });
                 self.sprite_atlas.take_glyphs_invalidated();
                 self.glyph_cache.clear();
+                self.line_glyph_cache.clear();
                 self.last_atlas_scale_factor = scale_factor;
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
+                self.line_glyph_cache.clear();
             }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
@@ -4312,6 +4341,7 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
+        self.line_glyph_cache.finish_frame();
         self.path_tiles_cache.finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
 
@@ -5772,24 +5802,50 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
-        self.invalidator.debug_assert_paint();
+        let mut glyph = self.place_glyph(context, origin.x, font_id, glyph_id, font_size, color);
+        self.paint_placed_glyph(context, &mut glyph, origin.y)
+    }
 
-        let element_opacity = context.element_opacity;
+    /// The part of painting a monochrome glyph that only depends on where it is on the x axis:
+    /// its render parameters, for a subpixel variant on the y axis of zero, and its device x.
+    pub(crate) fn place_glyph(
+        &self,
+        context: &mut GlyphPaintContext,
+        origin_x: Pixels,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> PlacedGlyph {
         let scale_factor = context.scale_factor;
-        let glyph_origin = origin.scale(scale_factor);
+        let (integer_x, subpixel_variant_x) =
+            quantize_glyph_axis(origin_x.0 * scale_factor, SUBPIXEL_VARIANTS_X);
+        PlacedGlyph {
+            params: RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size,
+                subpixel_variant: Point::new(subpixel_variant_x, 0),
+                scale_factor,
+                is_emoji: false,
+                subpixel_rendering: self.glyph_subpixel_rendering(context, font_id, font_size),
+                dilation: self.glyph_dilation(context, color),
+            },
+            integer_x: ScaledPixels(integer_x),
+            color,
+            resolved: None,
+        }
+    }
 
-        let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
-                / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
-                / SUBPIXEL_VARIANTS_Y as f32,
-        );
-        let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
-        );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = match context.subpixel_rendering {
+    /// Whether glyphs of the font at the size render subpixel glyphs, remembered in `context`
+    /// for the last font asked for.
+    pub(crate) fn glyph_subpixel_rendering(
+        &self,
+        context: &mut GlyphPaintContext,
+        font_id: FontId,
+        font_size: Pixels,
+    ) -> bool {
+        match context.subpixel_rendering {
             Some((cached_font_id, cached_font_size, subpixel_rendering))
                 if cached_font_id == font_id && cached_font_size == font_size =>
             {
@@ -5800,43 +5856,83 @@ impl Window {
                 context.subpixel_rendering = Some((font_id, font_size, subpixel_rendering));
                 subpixel_rendering
             }
-        };
-        let dilation = match context.dilation {
+        }
+    }
+
+    /// The dilation of glyphs in the color, remembered in `context` for the last color asked
+    /// for.
+    pub(crate) fn glyph_dilation(&self, context: &mut GlyphPaintContext, color: Hsla) -> u8 {
+        match context.dilation {
             Some((cached_color, dilation)) if cached_color == color => dilation,
             _ => {
                 let dilation = self.text_system().glyph_dilation_for_color(color);
                 context.dilation = Some((color, dilation));
                 dilation
             }
-        };
-        let params = RenderGlyphParams {
-            font_id,
-            glyph_id,
-            font_size,
-            subpixel_variant,
-            scale_factor,
-            is_emoji: false,
-            subpixel_rendering,
-            dilation,
-        };
+        }
+    }
 
-        let (raster_bounds, tile) =
-            self.glyph_cache
-                .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
+    /// Paints a glyph placed on the x axis by [`Self::place_glyph`] or [`Self::place_emoji`]
+    /// at `origin_y`. The glyph keeps its raster bounds and atlas tile, so painting it again
+    /// doesn't look them up again.
+    pub(crate) fn paint_placed_glyph(
+        &mut self,
+        context: &GlyphPaintContext,
+        glyph: &mut PlacedGlyph,
+        origin_y: Pixels,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let scaled_y = origin_y.0 * context.scale_factor;
+        let integer_y = if glyph.params.is_emoji {
+            round_half_toward_zero(scaled_y)
+        } else {
+            let (integer_y, subpixel_variant_y) =
+                quantize_glyph_axis(scaled_y, SUBPIXEL_VARIANTS_Y);
+            if glyph.params.subpixel_variant.y != subpixel_variant_y {
+                glyph.params.subpixel_variant.y = subpixel_variant_y;
+                glyph.resolved = None;
+            }
+            integer_y
+        };
+        let (raster_bounds, tile) = match glyph.resolved {
+            Some(resolved) => resolved,
+            None => {
+                let resolved = self.glyph_cache.resolve_glyph(
+                    glyph.params.clone(),
+                    &self.text_system,
+                    &self.sprite_atlas,
+                )?;
+                glyph.resolved = Some(resolved);
+                resolved
+            }
+        };
         if let Some(tile) = tile {
+            let integer_origin = point(glyph.integer_x, ScaledPixels(integer_y));
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = context.content_mask;
 
-            if subpixel_rendering {
+            if glyph.params.is_emoji {
+                self.next_frame.scene.insert_primitive(PolychromeSprite {
+                    order: 0,
+                    pad: 0,
+                    grayscale: false.into(),
+                    bounds,
+                    corner_radii: Default::default(),
+                    content_mask,
+                    tile,
+                    opacity: context.element_opacity,
+                });
+            } else if glyph.params.subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
                     order: 0,
                     pad: 0,
                     bounds,
                     content_mask,
-                    color: color.opacity(element_opacity),
+                    color: glyph.color.opacity(context.element_opacity),
                     tile,
                     transformation: TransformationMatrix::unit(),
                 });
@@ -5846,7 +5942,7 @@ impl Window {
                     animation: SpriteAnimationId::NONE,
                     bounds,
                     content_mask,
-                    color: color.opacity(element_opacity),
+                    color: glyph.color.opacity(context.element_opacity),
                     tile,
                     transformation: TransformationMatrix::unit(),
                 });
@@ -5904,45 +6000,35 @@ impl Window {
         glyph_id: GlyphId,
         font_size: Pixels,
     ) -> Result<()> {
-        self.invalidator.debug_assert_paint();
+        let mut glyph = self.place_emoji(context, origin.x, font_id, glyph_id, font_size);
+        self.paint_placed_glyph(context, &mut glyph, origin.y)
+    }
 
+    /// Like [`Self::place_glyph`], for an emoji.
+    pub(crate) fn place_emoji(
+        &self,
+        context: &GlyphPaintContext,
+        origin_x: Pixels,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+    ) -> PlacedGlyph {
         let scale_factor = context.scale_factor;
-        let glyph_origin = origin.scale(scale_factor);
-        let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
-        let params = RenderGlyphParams {
-            font_id,
-            glyph_id,
-            font_size,
-            subpixel_variant: Default::default(),
-            scale_factor,
-            is_emoji: true,
-            subpixel_rendering: false,
-            dilation: 0,
-        };
-
-        let (raster_bounds, tile) =
-            self.glyph_cache
-                .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
-        if let Some(tile) = tile {
-            let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
-                size: tile.bounds.size.map(Into::into),
-            };
-            let content_mask = context.content_mask;
-            let opacity = context.element_opacity;
-
-            self.next_frame.scene.insert_primitive(PolychromeSprite {
-                order: 0,
-                pad: 0,
-                grayscale: false.into(),
-                bounds,
-                corner_radii: Default::default(),
-                content_mask,
-                tile,
-                opacity,
-            });
+        PlacedGlyph {
+            params: RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size,
+                subpixel_variant: Default::default(),
+                scale_factor,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            },
+            integer_x: ScaledPixels(round_half_toward_zero(origin_x.0 * scale_factor)),
+            color: Hsla::default(),
+            resolved: None,
         }
-        Ok(())
     }
 
     /// Paint a monochrome SVG into the scene for the next frame at the current stacking context.

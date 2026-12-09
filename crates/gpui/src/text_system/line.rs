@@ -1,9 +1,11 @@
 use crate::{
-    App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
-    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    App, Bounds, DevicePixels, FontId, GlyphPaintContext, Half, Hsla, LineLayout, Pixels,
+    PlacedGlyph, Point, RenderGlyphParams, Result, SharedString, Size, StrikethroughStyle,
+    TextAlign, UnderlineStyle, Window, WrapBoundary, WrappedLineLayout, black, fill, point, px,
+    size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
+use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 use std::{ops::Range, sync::Arc};
 
@@ -116,6 +118,7 @@ impl ShapedLine {
         paint_line(
             origin,
             &self.layout,
+            Some(&self.layout),
             line_height,
             align,
             align_width,
@@ -147,6 +150,7 @@ impl ShapedLine {
         paint_line(
             origin,
             &self.layout,
+            Some(&self.layout),
             line_height,
             align,
             align_width,
@@ -402,6 +406,7 @@ impl LineLayout {
         paint_line(
             origin,
             self,
+            None,
             line_height,
             align,
             align_width,
@@ -479,6 +484,7 @@ impl WrappedLine {
         paint_line(
             origin,
             &self.layout.unwrapped_layout,
+            Some(&self.layout.unwrapped_layout),
             line_height,
             align,
             align_width,
@@ -529,9 +535,12 @@ impl WrappedLine {
 ///
 /// `reports_underlines` is set when `paint_underline` must see every underline, even one
 /// that would be clipped away; otherwise a line out of the content mask isn't walked.
+/// `shared_layout`, the `Arc` holding `layout` if there is one, lets the line's glyphs be
+/// kept for the next paint in the window's [`LineGlyphCache`].
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
+    shared_layout: Option<&Arc<LineLayout>>,
     line_height: Pixels,
     align: TextAlign,
     align_width: Option<Pixels>,
@@ -557,6 +566,28 @@ fn paint_line(
         window,
     ) {
         return Ok(());
+    }
+    if let Some(shared_layout) = shared_layout
+        && !has_strokes(decoration_runs)
+    {
+        #[cfg(test)]
+        let cached = !tests::LINE_GLYPH_CACHE_DISABLED.get();
+        #[cfg(not(test))]
+        let cached = true;
+        if cached
+            && let Some(result) = paint_line_from_cache(
+                origin,
+                shared_layout,
+                line_height,
+                align,
+                align_width,
+                decoration_runs,
+                wrap_boundaries,
+                window,
+            )
+        {
+            return result;
+        }
     }
     window.paint_layer(|window| {
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
@@ -895,6 +926,378 @@ fn has_background(decoration_runs: &[DecorationRun]) -> bool {
         .any(|run| run.background_color.is_some())
 }
 
+/// Underlines and strikethroughs are painted between a line's glyphs, so a line that has any
+/// isn't painted from the [`LineGlyphCache`].
+fn has_strokes(decoration_runs: &[DecorationRun]) -> bool {
+    decoration_runs
+        .iter()
+        .any(|run| run.underline.is_some() || run.strikethrough.is_some())
+}
+
+/// How many glyphs the emptied glyph lists the cache keeps for new lines may hold.
+const MAX_SPARE_GLYPHS: usize = 16_384;
+
+/// The glyphs of the lines a window painted in this frame and the previous one, placed on the
+/// x axis, with their atlas tiles. A line painted again with the same layout, at the same x and
+/// in the same colors, paints these instead of placing each glyph and looking it up again, at
+/// whatever y it is painted: scrolling doesn't change them. Browsers keep text blobs for the same
+/// reason.
+///
+/// A line's glyphs are kept from its second paint in a row, so a line painted only once, as
+/// when its font size is animated, is only noted.
+///
+/// The cached tiles are the ones the window's glyph cache holds, and they are dropped with them,
+/// when the atlas loses glyphs or the scale factor changes.
+#[derive(Default)]
+pub(crate) struct LineGlyphCache {
+    current_frame: FxHashMap<LineGlyphsKey, LineGlyphs>,
+    previous_frame: FxHashMap<LineGlyphsKey, LineGlyphs>,
+    spare_glyph_lists: Vec<Vec<LineGlyph>>,
+    spare_glyphs: usize,
+}
+
+impl LineGlyphCache {
+    /// Forgets the lines that weren't painted in the frame that ends.
+    pub(crate) fn finish_frame(&mut self) {
+        for (_, lines) in self.previous_frame.drain() {
+            let mut glyphs = lines.glyphs;
+            if glyphs.capacity() > 0 && self.spare_glyphs + glyphs.capacity() <= MAX_SPARE_GLYPHS {
+                glyphs.clear();
+                self.spare_glyphs += glyphs.capacity();
+                self.spare_glyph_lists.push(glyphs);
+            }
+        }
+        std::mem::swap(&mut self.current_frame, &mut self.previous_frame);
+    }
+
+    /// Forgets every line, along with the atlas tiles it holds.
+    pub(crate) fn clear(&mut self) {
+        self.current_frame.clear();
+        self.previous_frame.clear();
+    }
+
+    fn spare_glyph_list(&mut self) -> Vec<LineGlyph> {
+        let glyphs = self.spare_glyph_lists.pop().unwrap_or_default();
+        self.spare_glyphs -= glyphs.capacity();
+        glyphs
+    }
+
+    /// The lines that hold placed glyphs.
+    #[cfg(test)]
+    pub(crate) fn placed_lines(&self) -> usize {
+        self.current_frame
+            .values()
+            .chain(self.previous_frame.values())
+            .filter(|lines| lines.placed)
+            .count()
+    }
+}
+
+/// What a line's glyphs are placed from on the x axis, but for what [`LineGlyphs::matches`]
+/// checks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LineGlyphsKey {
+    /// The layout's address, which can't be another layout's while [`LineGlyphs`] holds it.
+    layout: usize,
+    origin_x: u32,
+    align: u8,
+    /// Left-aligned lines don't read it.
+    align_width: Option<u32>,
+    scale_factor: u32,
+}
+
+struct LineGlyphs {
+    layout: Arc<LineLayout>,
+    wrap_boundaries: SmallVec<[WrapBoundary; 4]>,
+    decoration_runs: SmallVec<[(u32, Hsla); 8]>,
+    /// Whether each run's font renders subpixel glyphs.
+    subpixel_rendering: SmallVec<[(FontId, bool); 4]>,
+    /// The dilation of each color the glyphs can be painted in.
+    dilations: SmallVec<[(Hsla, u8); 8]>,
+    /// Whether `glyphs` holds the line's glyphs. Until then, the line was only seen once and
+    /// nothing else is set.
+    placed: bool,
+    glyphs: Vec<LineGlyph>,
+}
+
+struct LineGlyph {
+    /// Where the glyph's box starts, on the x axis.
+    x: Pixels,
+    /// The glyph's offset from the baseline.
+    position_y: Pixels,
+    /// The box of the glyph's font, tested against the content mask.
+    font_box: Size<Pixels>,
+    /// The wrapped row the glyph is on.
+    row: u32,
+    glyph: PlacedGlyph,
+}
+
+impl LineGlyphs {
+    /// Notes what the glyphs of a line painted with these decorations and wraps are placed
+    /// from, for [`Self::matches`].
+    fn note(
+        &mut self,
+        decoration_runs: &[DecorationRun],
+        wrap_boundaries: &[WrapBoundary],
+        window: &Window,
+        context: &mut GlyphPaintContext,
+    ) {
+        let layout = &*self.layout;
+        self.wrap_boundaries.clear();
+        self.wrap_boundaries.extend_from_slice(wrap_boundaries);
+        self.decoration_runs.clear();
+        self.decoration_runs
+            .extend(decoration_runs.iter().map(|run| (run.len, run.color)));
+        self.subpixel_rendering.clear();
+        self.subpixel_rendering
+            .extend(layout.runs.iter().map(|run| {
+                (
+                    run.font_id,
+                    window.glyph_subpixel_rendering(context, run.font_id, layout.font_size),
+                )
+            }));
+        self.dilations.clear();
+        // Glyphs before the first decoration run are black.
+        for color in std::iter::once(black()).chain(decoration_runs.iter().map(|run| run.color)) {
+            if self.dilations.last().is_none_or(|&(last, _)| last != color) {
+                self.dilations
+                    .push((color, window.glyph_dilation(context, color)));
+            }
+        }
+    }
+
+    /// Whether the glyphs were placed with these decorations and wraps, and whether their fonts
+    /// and colors are still rendered as they were then.
+    fn matches(
+        &self,
+        decoration_runs: &[DecorationRun],
+        wrap_boundaries: &[WrapBoundary],
+        window: &Window,
+        context: &mut GlyphPaintContext,
+    ) -> bool {
+        self.wrap_boundaries.as_slice() == wrap_boundaries
+            && self.decoration_runs.len() == decoration_runs.len()
+            && self
+                .decoration_runs
+                .iter()
+                .zip(decoration_runs)
+                .all(|(&(len, color), run)| len == run.len && color == run.color)
+            && self.subpixel_rendering.iter().all(|&(font_id, subpixel)| {
+                window.glyph_subpixel_rendering(context, font_id, self.layout.font_size) == subpixel
+            })
+            && self
+                .dilations
+                .iter()
+                .all(|&(color, dilation)| window.glyph_dilation(context, color) == dilation)
+    }
+
+    /// Places the glyphs as `paint_line` does, which this follows step by step.
+    fn place(
+        &mut self,
+        origin_x: Pixels,
+        align: TextAlign,
+        align_width: Option<Pixels>,
+        decoration_runs: &[DecorationRun],
+        wrap_boundaries: &[WrapBoundary],
+        window: &Window,
+        context: &mut GlyphPaintContext,
+    ) {
+        let layout = &*self.layout;
+        self.glyphs.clear();
+        self.glyphs
+            .reserve(layout.runs.iter().map(|run| run.glyphs.len()).sum());
+
+        // Only the x of the origin is read.
+        let origin = point(origin_x, px(0.));
+        let mut decoration_runs = decoration_runs.iter();
+        let mut wraps = wrap_boundaries.iter().peekable();
+        let mut run_end = 0;
+        let mut color = black();
+        let text_system = window.text_system().clone();
+        let mut glyph_x = aligned_origin_x(
+            origin,
+            align_width.unwrap_or(layout.width),
+            px(0.0),
+            &align,
+            layout,
+            wraps.peek(),
+        );
+        let mut anchor_x = glyph_x;
+        let mut anchor_position = px(0.);
+        let mut row = 0;
+        for (run_ix, run) in layout.runs.iter().enumerate() {
+            let font_box = text_system.bounding_box(run.font_id, layout.font_size).size;
+
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                glyph_x = anchor_x + (glyph.position.x - anchor_position);
+
+                if wraps.peek() == Some(&&WrapBoundary { run_ix, glyph_ix }) {
+                    wraps.next();
+                    glyph_x = aligned_origin_x(
+                        origin,
+                        align_width.unwrap_or(layout.width),
+                        glyph.position.x,
+                        &align,
+                        layout,
+                        wraps.peek(),
+                    );
+                    row += 1;
+                    anchor_x = glyph_x;
+                    anchor_position = glyph.position.x;
+                }
+
+                if glyph.index >= run_end {
+                    let mut style_run = decoration_runs.next();
+
+                    // ignore style runs that apply to a partial glyph
+                    while let Some(run) = style_run {
+                        if glyph.index < run_end + (run.len as usize) {
+                            break;
+                        }
+                        run_end += run.len as usize;
+                        style_run = decoration_runs.next();
+                    }
+
+                    if let Some(style_run) = style_run {
+                        run_end += style_run.len as usize;
+                        color = style_run.color;
+                    } else {
+                        run_end = layout.len;
+                    }
+                }
+
+                // As `paint_line` adds the baseline and the glyph's offsets to its origin.
+                let paint_x = (glyph_x + px(0.)) + px(0.);
+                let placed = if glyph.is_emoji {
+                    window.place_emoji(context, paint_x, run.font_id, glyph.id, layout.font_size)
+                } else {
+                    window.place_glyph(
+                        context,
+                        paint_x,
+                        run.font_id,
+                        glyph.id,
+                        layout.font_size,
+                        color,
+                    )
+                };
+                self.glyphs.push(LineGlyph {
+                    x: glyph_x,
+                    position_y: glyph.position.y,
+                    font_box,
+                    row,
+                    glyph: placed,
+                });
+            }
+        }
+        self.placed = true;
+    }
+
+    /// Paints the glyphs of the line whose first row is at `origin_y`, as `paint_line` would.
+    fn paint(
+        &mut self,
+        origin_y: Pixels,
+        line_height: Pixels,
+        window: &mut Window,
+        context: &GlyphPaintContext,
+    ) -> Result<()> {
+        let layout = &*self.layout;
+        let content_mask = window.content_mask().bounds;
+        let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
+        let baseline_offset = point(px(0.), padding_top + layout.ascent);
+        let mut row = 0;
+        let mut row_y = origin_y;
+        for glyph in &mut self.glyphs {
+            while row < glyph.row {
+                row_y += line_height;
+                row += 1;
+            }
+            let max_glyph_bounds = Bounds {
+                origin: point(glyph.x, row_y),
+                size: glyph.font_box,
+            };
+            if max_glyph_bounds.intersects(&content_mask) {
+                let paint_y = (row_y + baseline_offset.y) + glyph.position_y;
+                window.paint_placed_glyph(context, &mut glyph.glyph, paint_y)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Paints the glyphs of a line that has no underlines or strikethroughs from the window's
+/// [`LineGlyphCache`], placing them first if they weren't placed the same way. A line seen for
+/// the first time is only noted, and `None` is returned for `paint_line` to paint it.
+fn paint_line_from_cache(
+    origin: Point<Pixels>,
+    layout: &Arc<LineLayout>,
+    line_height: Pixels,
+    align: TextAlign,
+    align_width: Option<Pixels>,
+    decoration_runs: &[DecorationRun],
+    wrap_boundaries: &[WrapBoundary],
+    window: &mut Window,
+) -> Option<Result<()>> {
+    let mut context = window.glyph_paint_context();
+    let key = LineGlyphsKey {
+        layout: Arc::as_ptr(layout) as usize,
+        origin_x: origin.x.0.to_bits(),
+        align: match align {
+            TextAlign::Left => 0,
+            TextAlign::Center => 1,
+            TextAlign::Right => 2,
+        },
+        align_width: match align {
+            TextAlign::Left => None,
+            TextAlign::Center | TextAlign::Right => align_width.map(|width| width.0.to_bits()),
+        },
+        scale_factor: context.scale_factor().to_bits(),
+    };
+    let cache = &mut window.line_glyph_cache;
+    let lines = cache
+        .current_frame
+        .remove(&key)
+        .or_else(|| cache.previous_frame.remove(&key));
+    let (lines, result) = match lines {
+        Some(mut lines) => {
+            if !(lines.placed
+                && lines.matches(decoration_runs, wrap_boundaries, window, &mut context))
+            {
+                if lines.glyphs.capacity() == 0 {
+                    lines.glyphs = window.line_glyph_cache.spare_glyph_list();
+                }
+                lines.note(decoration_runs, wrap_boundaries, window, &mut context);
+                lines.place(
+                    origin.x,
+                    align,
+                    align_width,
+                    decoration_runs,
+                    wrap_boundaries,
+                    window,
+                    &mut context,
+                );
+            }
+            let result =
+                window.paint_layer(|window| lines.paint(origin.y, line_height, window, &context));
+            (lines, Some(result))
+        }
+        // Seen for the first time: only noted.
+        None => (
+            LineGlyphs {
+                layout: layout.clone(),
+                wrap_boundaries: SmallVec::new(),
+                decoration_runs: SmallVec::new(),
+                subpixel_rendering: SmallVec::new(),
+                dilations: SmallVec::new(),
+                placed: false,
+                glyphs: Vec::new(),
+            },
+            None,
+        ),
+    };
+    window.line_glyph_cache.current_frame.insert(key, lines);
+    result
+}
+
 fn paint_line_background(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -1089,6 +1492,9 @@ mod tests {
         /// Makes `paint_line` read the glyph context again for every glyph, as
         /// `Window::paint_glyph` does, to compare against.
         pub(super) static FRESH_GLYPH_CONTEXT: Cell<bool> = const { Cell::new(false) };
+        /// Makes `paint_line` paint every glyph itself rather than from the line glyph cache,
+        /// to compare against.
+        pub(super) static LINE_GLYPH_CACHE_DISABLED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The primitives a paint left in the scene, and how many layers it opened.
@@ -1394,13 +1800,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_line_glyphs_paint_as_glyph_by_glyph() {
-        let mut cx = TestAppContext::build_with_text_system(
-            crate::TestDispatcher::new(0),
-            None,
-            Arc::new(GlyphParamsTextSystem),
-        );
+    /// A line of glyphs in several fonts, with emoji and offsets from the baseline.
+    fn varied_glyph_layout() -> Arc<LineLayout> {
         // Fonts 0 and 2 render subpixel glyphs where the window supports them, font 1 doesn't.
         // A font comes back after another and a color after another one, glyph 0 rasterizes
         // to nothing, and emoji are painted in color.
@@ -1445,14 +1846,24 @@ mod tests {
                     .collect(),
             },
         ];
-        let layout = Arc::new(LineLayout {
+        Arc::new(LineLayout {
             font_size: px(15.),
             width: px(86.6),
             ascent: px(12.),
             descent: px(4.),
             runs,
             len: 14,
-        });
+        })
+    }
+
+    #[test]
+    fn test_line_glyphs_paint_as_glyph_by_glyph() {
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(GlyphParamsTextSystem),
+        );
+        let layout = varied_glyph_layout();
         let colors = [
             black(),
             hsla(0., 1., 0.9, 1.),
@@ -1548,6 +1959,187 @@ mod tests {
                 }
             });
         }
+        crate::platform::SUBPIXEL_RENDERING_SUPPORTED.set(false);
+        cx.quit();
+    }
+
+    #[test]
+    fn test_line_glyph_cache_paints_as_glyph_by_glyph() {
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(GlyphParamsTextSystem),
+        );
+        let layout = varied_glyph_layout();
+        let other_layout = varied_glyph_layout();
+        // Same lengths and colors but for the last run, a run that ends inside a glyph, and a
+        // run that goes past the end of the line.
+        let decorations = |last_color: Hsla| {
+            [
+                (2, black()),
+                (3, hsla(0., 1., 0.9, 1.)),
+                (1, hsla(0.6, 1., 0.5, 0.7)),
+                (6, black()),
+                (5, last_color),
+            ]
+            .into_iter()
+            .map(|(len, color)| DecorationRun {
+                len,
+                color,
+                background_color: (len == 3).then_some(black()),
+                underline: None,
+                strikethrough: None,
+            })
+            .collect::<SmallVec<[DecorationRun; 32]>>()
+        };
+        let line = |layout: &Arc<LineLayout>, last_color: Hsla| ShapedLine {
+            layout: layout.clone(),
+            text: SharedString::new("abcdefghijklmn"),
+            decoration_runs: decorations(last_color),
+        };
+        let wrapped = |wraps: &[(usize, usize)]| WrappedLine {
+            layout: Arc::new(WrappedLineLayout {
+                unwrapped_layout: layout.clone(),
+                wrap_boundaries: wraps
+                    .iter()
+                    .map(|&(run_ix, glyph_ix)| WrapBoundary { run_ix, glyph_ix })
+                    .collect(),
+                wrap_width: Some(px(40.)),
+            }),
+            text: SharedString::new("abcdefghijklmn"),
+            decoration_runs: decorations(black()).into_vec(),
+        };
+        let lines = [
+            line(&layout, hsla(0.3, 1., 0.1, 1.)),
+            line(&layout, hsla(0.3, 1., 0.95, 1.)),
+            line(&other_layout, hsla(0.3, 1., 0.1, 1.)),
+        ];
+        let wrapped_lines = [wrapped(&[(1, 1), (3, 0)]), wrapped(&[(0, 2)])];
+
+        let frame = Rc::new(Cell::new(0));
+        let painted_frames = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let frame = frame.clone();
+            let painted_frames = painted_frames.clone();
+            move |_, _| {
+                UnderlineHandlerTestView(Rc::new(move |window, cx| {
+                    let frame = frame.get();
+                    // A frame can be drawn more than once; the first draw follows the loss.
+                    let first_draw = !painted_frames.borrow().contains(&frame);
+                    painted_frames.borrow_mut().push(frame);
+                    if frame == 3 && first_draw {
+                        assert_eq!(
+                            window.line_glyph_cache.placed_lines(),
+                            0,
+                            "lines are dropped with the glyphs the atlas lost"
+                        );
+                    }
+                    let masks = [
+                        Bounds {
+                            origin: point(px(20.), px(0.)),
+                            size: size(px(30.), px(500.)),
+                        },
+                        Bounds {
+                            origin: point(px(-100.), px(-100.)),
+                            size: size(px(1000.), px(1000.)),
+                        },
+                    ];
+                    let mut painted_lines = 0;
+                    for (paint_ix, (x, y)) in [
+                        (0., 20.),
+                        (0., 20.),
+                        (0., 33.37),
+                        (3.37, 21.61),
+                        (3.37, -5.5),
+                        (0., 20.),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let origin = point(px(x), px(y));
+                        for mask in masks {
+                            for align in [TextAlign::Left, TextAlign::Right] {
+                                let mut paint = |window: &mut Window| {
+                                    for line in &lines {
+                                        line.paint(
+                                            origin,
+                                            px(18.),
+                                            align,
+                                            Some(px(120.)),
+                                            window,
+                                            cx,
+                                        )
+                                        .unwrap();
+                                    }
+                                    for wrapped in &wrapped_lines {
+                                        wrapped
+                                            .paint(origin, px(18.), align, None, window, cx)
+                                            .unwrap();
+                                    }
+                                };
+                                // Either goes first, since only the first resolves new glyphs.
+                                let cache_first = (paint_ix + frame).is_multiple_of(2);
+                                let mut paint_with = |cached: bool| {
+                                    LINE_GLYPH_CACHE_DISABLED.set(!cached);
+                                    let painted =
+                                        painted_primitives(window, true, mask, &mut paint);
+                                    LINE_GLYPH_CACHE_DISABLED.set(false);
+                                    painted
+                                };
+                                let first = paint_with(cache_first);
+                                let second = paint_with(!cache_first);
+                                assert_eq!(first, second, "frame {frame}, paint {paint_ix}");
+                                if !window.next_frame.scene.monochrome_sprites.is_empty() {
+                                    painted_lines += 1;
+                                }
+                            }
+                        }
+                    }
+                    assert!(painted_lines > 0);
+                    assert!(window.line_glyph_cache.placed_lines() > 0);
+                    window.next_frame.scene.clear();
+                    if frame == 2 {
+                        // The atlas loses its glyphs, and the next ones land elsewhere.
+                        let atlas = window.platform_window.sprite_atlas();
+                        atlas.remove_where(&mut |_| true);
+                        atlas
+                            .get_or_insert_with(
+                                crate::AtlasKey::Svg(crate::RenderSvgParams {
+                                    path: "shifts the glyph tiles".into(),
+                                    size: size(DevicePixels(64), DevicePixels(64)),
+                                }),
+                                &mut || {
+                                    Ok(Some((
+                                        size(DevicePixels(64), DevicePixels(64)),
+                                        std::borrow::Cow::Owned(vec![0xff; 64 * 64]),
+                                    )))
+                                },
+                            )
+                            .unwrap();
+                    }
+                }))
+            }
+        });
+        // The text rendering changes between frames, so do the scale and the atlas.
+        for (frame_ix, (scale, subpixel)) in [
+            (1., false),
+            (1., false),
+            (1., true),
+            (1., true),
+            (1.5, true),
+            (2., false),
+            (2., false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            frame.set(frame_ix);
+            crate::platform::SUBPIXEL_RENDERING_SUPPORTED.set(subpixel);
+            cx.simulate_window_scale_factor_change(window.into(), scale);
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+        assert!(painted_frames.borrow().contains(&3));
         crate::platform::SUBPIXEL_RENDERING_SUPPORTED.set(false);
         cx.quit();
     }
@@ -1866,6 +2458,7 @@ mod tests {
                 paint_line(
                     origin,
                     &wrapped.unwrapped_layout,
+                    Some(&wrapped.unwrapped_layout),
                     line_height,
                     TextAlign::Left,
                     Some(px(16.)),
