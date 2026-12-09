@@ -263,7 +263,12 @@ impl Element for &'static str {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(SharedString::new_static(self), None, window, cx);
+        let layout_id = state.layout(
+            SharedString::new_static(self),
+            MeasureRuns::Default,
+            window,
+            cx,
+        );
         (layout_id, state)
     }
 
@@ -329,7 +334,7 @@ impl Element for SharedString {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, window, cx);
+        let layout_id = state.layout(self.clone(), MeasureRuns::Default, window, cx);
         (layout_id, state)
     }
 
@@ -534,18 +539,25 @@ impl Element for StyledText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let font_family_overrides = self.delayed_font_family_overrides.take();
-        let mut runs = self.runs.take().or_else(|| {
-            self.delayed_highlights.take().map(|delayed_highlights| {
-                Self::compute_runs(&self.text, &window.text_style(), delayed_highlights)
-            })
-        });
-
-        if let Some(ref overrides) = font_family_overrides {
-            let runs =
-                runs.get_or_insert_with(|| vec![window.text_style().to_run(self.text.len())]);
-            Self::apply_font_family_overrides(runs, overrides);
-        }
+        let runs = match (self.runs.take(), self.delayed_font_family_overrides.take()) {
+            (Some(runs), None) => MeasureRuns::Runs(runs),
+            // Highlights become runs over the text style only if the text is measured.
+            (None, None) => match self.delayed_highlights.take() {
+                Some(highlights) => MeasureRuns::Highlights(highlights),
+                None => MeasureRuns::Default,
+            },
+            (runs, Some(overrides)) => {
+                let mut runs = runs
+                    .or_else(|| {
+                        self.delayed_highlights.take().map(|delayed_highlights| {
+                            Self::compute_runs(&self.text, &window.text_style(), delayed_highlights)
+                        })
+                    })
+                    .unwrap_or_else(|| vec![window.text_style().to_run(self.text.len())]);
+                Self::apply_font_family_overrides(&mut runs, &overrides);
+                MeasureRuns::Runs(runs)
+            }
+        };
 
         let layout_id = self.layout.layout(self.text.clone(), runs, window, cx);
         (layout_id, ())
@@ -622,14 +634,25 @@ struct TextLayoutInner {
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    /// `None` for a single run in `text_style`, which is then only built to measure.
-    runs: Option<Vec<TextRun>>,
+    runs: MeasureRuns,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
     scale_factor: f32,
     font_generation: usize,
     element_state: TextLayout,
+}
+
+/// How a measured text is styled. Runs that follow from `text_style` are only built to
+/// measure the text, so a text that kept its measurement never builds them.
+#[derive(PartialEq)]
+enum MeasureRuns {
+    /// A single run in the text style.
+    Default,
+    /// Runs given by the element.
+    Runs(Vec<TextRun>),
+    /// Highlights over the text style, as given to [`StyledText::with_highlights`].
+    Highlights(Vec<(Range<usize>, HighlightStyle)>),
 }
 
 impl Drop for TextMeasure {
@@ -747,9 +770,15 @@ impl TextMeasure {
         }
 
         let default_run;
+        let highlight_runs;
         let runs = match runs {
-            Some(runs) => runs.as_slice(),
-            None => {
+            MeasureRuns::Runs(runs) => runs.as_slice(),
+            MeasureRuns::Highlights(highlights) => {
+                highlight_runs =
+                    StyledText::compute_runs(text, text_style, highlights.iter().cloned());
+                &highlight_runs
+            }
+            MeasureRuns::Default => {
                 default_run = [text_style.to_run(text.len())];
                 &default_run
             }
@@ -859,7 +888,7 @@ impl TextLayout {
     fn layout(
         &self,
         text: SharedString,
-        runs: Option<Vec<TextRun>>,
+        runs: MeasureRuns,
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
@@ -872,12 +901,7 @@ impl TextLayout {
         )
     }
 
-    fn measurement(
-        &self,
-        text: SharedString,
-        runs: Option<Vec<TextRun>>,
-        window: &Window,
-    ) -> TextMeasure {
+    fn measurement(&self, text: SharedString, runs: MeasureRuns, window: &Window) -> TextMeasure {
         let text_style = window.text_style();
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         let line_height = window.pixel_snap(
@@ -1450,12 +1474,12 @@ mod tests {
             let fresh_size =
                 |space: Size<crate::AvailableSpace>, window: &mut Window, cx: &mut App| {
                     TextLayout::default()
-                        .measurement(text.clone(), None, window)
+                        .measurement(text.clone(), MeasureRuns::Default, window)
                         .measure(Size::default(), space, false, window, cx)
                 };
 
             let layout = TextLayout::default();
-            let mut measure = layout.measurement(text.clone(), None, window);
+            let mut measure = layout.measurement(text.clone(), MeasureRuns::Default, window);
             let narrow_size = measure.measure(Size::default(), narrow, true, window, cx);
             // An unconstrained probe measures the unwrapped text, rather than answering
             // with the size of whatever was measured before it.
@@ -1476,7 +1500,7 @@ mod tests {
             // A measure with the same inputs takes over the lines, and measures the same
             // as one measuring from scratch.
             let next_layout = TextLayout::default();
-            let mut next = next_layout.measurement(text.clone(), None, window);
+            let mut next = next_layout.measurement(text.clone(), MeasureRuns::Default, window);
             assert!(next.reuse_measurement(&mut measure));
             assert_eq!(painted_height(&next_layout), Some(wide_size.height));
             for space in [narrow, wide, unconstrained] {
@@ -1486,7 +1510,11 @@ mod tests {
                 );
             }
 
-            let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
+            let mut changed = TextLayout::default().measurement(
+                "Other text".into(),
+                MeasureRuns::Default,
+                window,
+            );
             assert!(!changed.reuse_measurement(&mut next));
         });
     }
@@ -1501,11 +1529,12 @@ mod tests {
                 height: crate::AvailableSpace::MaxContent,
             };
             let default_layout = TextLayout::default();
-            let mut default_measure = default_layout.measurement(text.clone(), None, window);
+            let mut default_measure =
+                default_layout.measurement(text.clone(), MeasureRuns::Default, window);
             let explicit_layout = TextLayout::default();
             let explicit_run = vec![window.text_style().to_run(text.len())];
             let explicit_measure =
-                explicit_layout.measurement(text.clone(), Some(explicit_run), window);
+                explicit_layout.measurement(text.clone(), MeasureRuns::Runs(explicit_run), window);
             assert_eq!(
                 default_measure.measure(Size::default(), narrow, true, window, cx),
                 explicit_measure.measure(Size::default(), narrow, true, window, cx)
@@ -1528,11 +1557,121 @@ mod tests {
                 color: Some(crate::red()),
                 ..Default::default()
             });
-            let mut recolored = TextLayout::default().measurement(text.clone(), None, window);
+            let mut recolored =
+                TextLayout::default().measurement(text.clone(), MeasureRuns::Default, window);
             window.text_style_stack.pop();
             assert!(!recolored.reuse_measurement(&mut default_measure));
-            let mut same = TextLayout::default().measurement(text, None, window);
+            let mut same = TextLayout::default().measurement(text, MeasureRuns::Default, window);
             assert!(same.reuse_measurement(&mut default_measure));
+        });
+    }
+
+    #[crate::test]
+    fn highlights_measure_like_the_runs_they_stand_for(cx: &mut crate::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let text = SharedString::from("fn main() { let wrapped = several_words(that, wrap); }");
+            let highlights = vec![
+                (
+                    0..2,
+                    HighlightStyle {
+                        color: Some(crate::red()),
+                        font_weight: Some(crate::FontWeight::BOLD),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    3..7,
+                    HighlightStyle {
+                        background_color: Some(crate::blue()),
+                        underline: Some(crate::UnderlineStyle {
+                            thickness: crate::px(1.),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    16..23,
+                    HighlightStyle {
+                        font_style: Some(crate::FontStyle::Italic),
+                        strikethrough: Some(crate::StrikethroughStyle {
+                            thickness: crate::px(1.),
+                            ..Default::default()
+                        }),
+                        fade_out: Some(0.5),
+                        ..Default::default()
+                    },
+                ),
+            ];
+            let measure_with = |runs: MeasureRuns, window: &mut Window, cx: &mut App| {
+                let layout = TextLayout::default();
+                let measure = layout.measurement(text.clone(), runs, window);
+                let sizes = [crate::px(60.), crate::px(150.), crate::px(2000.)].map(|width| {
+                    measure.measure(
+                        Size::default(),
+                        Size {
+                            width: crate::AvailableSpace::Definite(width),
+                            height: crate::AvailableSpace::MaxContent,
+                        },
+                        true,
+                        window,
+                        cx,
+                    )
+                });
+                (layout, measure, sizes)
+            };
+
+            let explicit_runs =
+                StyledText::compute_runs(&text, &window.text_style(), highlights.iter().cloned());
+            let (explicit_layout, _, explicit_sizes) =
+                measure_with(MeasureRuns::Runs(explicit_runs), window, cx);
+            let (highlighted_layout, mut highlighted, highlighted_sizes) =
+                measure_with(MeasureRuns::Highlights(highlights.clone()), window, cx);
+            assert_eq!(highlighted_sizes, explicit_sizes);
+            {
+                let explicit = explicit_layout.0.borrow();
+                let highlighted = highlighted_layout.0.borrow();
+                let (explicit, highlighted) =
+                    (explicit.as_ref().unwrap(), highlighted.as_ref().unwrap());
+                assert_eq!(highlighted.lines.len(), explicit.lines.len());
+                for (highlighted, explicit) in highlighted.lines.iter().zip(&explicit.lines) {
+                    assert!(Arc::ptr_eq(&highlighted.layout, &explicit.layout));
+                    assert_eq!(highlighted.text, explicit.text);
+                    assert_eq!(
+                        format!("{:?}", highlighted.decoration_runs),
+                        format!("{:?}", explicit.decoration_runs)
+                    );
+                }
+            }
+
+            // The same highlights take over the measurement; other highlights, or the same
+            // highlights over another text style, don't.
+            let mut same = TextLayout::default().measurement(
+                text.clone(),
+                MeasureRuns::Highlights(highlights.clone()),
+                window,
+            );
+            assert!(same.reuse_measurement(&mut highlighted));
+            let mut recolored_highlights = highlights.clone();
+            recolored_highlights[0].1.color = Some(crate::green());
+            let mut recolored = TextLayout::default().measurement(
+                text.clone(),
+                MeasureRuns::Highlights(recolored_highlights),
+                window,
+            );
+            assert!(!recolored.reuse_measurement(&mut same));
+            window.text_style_stack.push(crate::TextStyleRefinement {
+                color: Some(crate::red()),
+                ..Default::default()
+            });
+            let mut restyled = TextLayout::default().measurement(
+                text,
+                MeasureRuns::Highlights(highlights),
+                window,
+            );
+            window.text_style_stack.pop();
+            assert!(!restyled.reuse_measurement(&mut same));
         });
     }
 
@@ -1545,7 +1684,7 @@ mod tests {
                 height: crate::AvailableSpace::MaxContent,
             };
             let measured = |layout: &TextLayout, window: &mut Window, cx: &mut App| {
-                let measure = layout.measurement("abc".into(), None, window);
+                let measure = layout.measurement("abc".into(), MeasureRuns::Default, window);
                 measure.measure(Size::default(), space, true, window, cx);
                 assert!(layout.0.borrow().is_some());
                 measure

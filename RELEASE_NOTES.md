@@ -59,6 +59,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: The bounds tree that assigns draw orders scans a leaf without branches, splits pages by sorting indices instead of entries, and searches each tier from its root page directly.
 - gpui: Wrapping a line finds its wrap boundaries without hashing every glyph.
 - gpui: A line wrapped at more than one width runs the Unicode line breaker once: its break opportunities are kept with the cached line from its second wrap on.
+- gpui: `StyledText` with highlights builds its text runs only when the text is measured, so highlighted text that did not change no longer rebuilds and compares them every frame.
 
 ### Fixed
 
