@@ -104,6 +104,7 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    sort_scratch: SortScratch,
 }
 
 #[expect(missing_docs)]
@@ -444,18 +445,20 @@ impl Scene {
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
-        let keys = &mut Vec::new();
-        sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
-        sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
+        let scratch = &mut self.sort_scratch;
+        sort_in_place(&mut self.shadows, scratch, |shadow| (shadow.order, 0));
+        sort_in_place(&mut self.quads, scratch, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
-        sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
-        sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
+        sort_in_place(&mut self.underlines, scratch, |underline| {
+            (underline.order, 0)
+        });
+        sort_in_place(&mut self.monochrome_sprites, scratch, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
-        sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
+        sort_in_place(&mut self.subpixel_sprites, scratch, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
-        sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
+        sort_in_place(&mut self.polychrome_sprites, scratch, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
@@ -532,36 +535,97 @@ impl Scene {
     }
 }
 
-/// Sorts small `(key, index)` pairs instead of the primitives themselves, then moves each
-/// primitive into place once. Primitives are large, so a comparison sort that shuffles them
-/// directly spends most of its time copying. Ties keep insertion order, as `sort_by_key`
-/// does, because the index is part of what is sorted.
+/// Reusable buffers for [`sort_in_place`].
+#[derive(Default)]
+struct SortScratch {
+    /// `(key, index)` pairs, for a comparison sort.
+    keys: Vec<(u64, u32)>,
+    /// How many primitives have each order, then where each order's run starts.
+    counts: Vec<u32>,
+    /// The index each primitive moves from, by the index it moves to.
+    sources: Vec<u32>,
+}
+
+/// Sorts primitives by `key`, keeping ties in insertion order as `sort_by_key` does.
+///
+/// It finds where each primitive goes, then moves each one into place once: primitives
+/// are large, so a sort that shuffles them directly spends most of its time copying.
+///
+/// The key's major part is a draw order, which is one more than the greatest order of
+/// what a primitive overlaps, so orders are few and small next to the number of
+/// primitives. They are then counted rather than compared: a counting sort is stable,
+/// and a run of one order only needs sorting again where its minor keys differ.
 fn sort_in_place<T: Copy>(
     primitives: &mut [T],
-    keys: &mut Vec<(u64, u32)>,
+    scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
     if primitives.is_sorted_by_key(&key) {
         return;
     }
-    keys.clear();
-    keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
-        let (major, minor) = key(primitive);
-        ((major as u64) << 32 | minor as u64, index as u32)
-    }));
-    keys.sort_unstable();
+    let mut max_order = 0;
+    let mut minor_keys_differ = false;
+    let first_minor = key(&primitives[0]).1;
+    for primitive in primitives.iter() {
+        let (order, minor) = key(primitive);
+        max_order = max_order.max(order);
+        minor_keys_differ |= minor != first_minor;
+    }
+    let sources = &mut scratch.sources;
+    sources.clear();
+    if (max_order as usize) <= primitives.len().saturating_mul(4) {
+        let counts = &mut scratch.counts;
+        counts.clear();
+        counts.resize(max_order as usize + 1, 0);
+        for primitive in primitives.iter() {
+            counts[key(primitive).0 as usize] += 1;
+        }
+        let mut start = 0;
+        for count in counts.iter_mut() {
+            let len = *count;
+            *count = start;
+            start += len;
+        }
+        sources.resize(primitives.len(), 0);
+        for (index, primitive) in primitives.iter().enumerate() {
+            let target = &mut counts[key(primitive).0 as usize];
+            sources[*target as usize] = index as u32;
+            *target += 1;
+        }
+        if minor_keys_differ {
+            // Each run now holds one order, by insertion order: sort it by minor key,
+            // the index breaking ties.
+            let mut run_start = 0;
+            for &run_end in counts.iter() {
+                let run = &mut sources[run_start..run_end as usize];
+                if run.len() > 1 {
+                    run.sort_unstable_by_key(|&index| (key(&primitives[index as usize]).1, index));
+                }
+                run_start = run_end as usize;
+            }
+        }
+    } else {
+        let keys = &mut scratch.keys;
+        keys.clear();
+        keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
+            let (major, minor) = key(primitive);
+            ((major as u64) << 32 | minor as u64, index as u32)
+        }));
+        keys.sort_unstable();
+        sources.extend(keys.iter().map(|&(_, index)| index));
+    }
 
-    // `keys[target].1` is the source index for `target`. Follow each cycle of that
+    // `sources[target]` is the source index for `target`. Follow each cycle of that
     // permutation, marking visited slots by pointing them at themselves.
     for start in 0..primitives.len() {
-        if keys[start].1 as usize == start {
+        if sources[start] as usize == start {
             continue;
         }
         let displaced = primitives[start];
         let mut target = start;
         loop {
-            let source = keys[target].1 as usize;
-            keys[target].1 = target as u32;
+            let source = sources[target] as usize;
+            sources[target] = target as u32;
             if source == start {
                 primitives[target] = displaced;
                 break;
@@ -1749,6 +1813,38 @@ mod tests {
             );
         }
         assert!(replayed_layers_as_units > 500);
+    }
+
+    #[test]
+    fn sorting_in_place_matches_a_stable_sort() {
+        let mut scratch = SortScratch::default();
+        for seed in 0..2000 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let len = rng.random_range(0..200);
+            // Few small orders are counted; many large ones are compared.
+            let max_order = match rng.random_range(0..4) {
+                0 => 1,
+                1 => 8,
+                2 => len as u32 * 4,
+                _ => u32::MAX,
+            };
+            let textures = rng.random_range(1..4);
+            let mut primitives = (0..len)
+                .map(|index| {
+                    let order = rng.random_range(0..=max_order);
+                    (order, rng.random_range(0..textures), index)
+                })
+                .collect::<Vec<_>>();
+            if rng.random_bool(0.1) {
+                primitives.sort();
+            }
+            let mut expected = primitives.clone();
+            expected.sort_by_key(|&(order, texture, _)| (order, texture));
+            sort_in_place(&mut primitives, &mut scratch, |&(order, texture, _)| {
+                (order, texture)
+            });
+            assert_eq!(primitives, expected, "seed {seed}");
+        }
     }
 
     #[test]
