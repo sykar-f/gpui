@@ -8,7 +8,7 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -369,12 +369,62 @@ impl LineLayout {
         (left, right)
     }
 
+    #[cfg(test)]
     fn compute_wrap_boundaries(
         &self,
         text: &str,
         wrap_width: Pixels,
         max_lines: Option<usize>,
         scratch: &mut WrapScratch,
+    ) -> SmallVec<[WrapBoundary; 1]> {
+        let WrapScratch {
+            glyph_starts,
+            break_indices,
+            glyphs,
+            ..
+        } = scratch;
+        self.wrap_break_indices(text, glyph_starts, break_indices);
+        self.wrap_boundaries(text, wrap_width, max_lines, break_indices, glyphs)
+    }
+
+    /// The line break opportunities in `text` at which this layout can be wrapped. They
+    /// depend only on the text and on where its glyphs start, not on the wrap width.
+    fn wrap_break_indices(
+        &self,
+        text: &str,
+        glyph_starts: &mut Vec<u64>,
+        break_indices: &mut Vec<usize>,
+    ) {
+        // Shaping can combine characters across a line break opportunity, so we ignore those
+        // break opportunities that would separate them.
+        glyph_starts.clear();
+        glyph_starts.resize(text.len() / 64 + 1, 0);
+        for run in &self.runs {
+            for glyph in &run.glyphs {
+                let index = glyph.index;
+                let word = index / 64;
+                if word >= glyph_starts.len() {
+                    glyph_starts.resize(word + 1, 0);
+                }
+                glyph_starts[word] |= 1 << (index % 64);
+            }
+        }
+        break_indices.clear();
+        break_indices.extend(LineWrapper::break_indices(text).filter(|&index| {
+            glyph_starts
+                .get(index / 64)
+                .is_some_and(|word| word & (1 << (index % 64)) != 0)
+        }));
+    }
+
+    /// Where this layout wraps at `wrap_width`, given its [`Self::wrap_break_indices`].
+    fn wrap_boundaries(
+        &self,
+        text: &str,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        break_indices: &[usize],
+        glyphs: &mut Vec<WrapGlyph>,
     ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
         let mut current_segment: Option<Range<usize>> = None;
@@ -385,42 +435,19 @@ impl LineLayout {
             glyph_ix: 0,
         };
         let mut last_boundary_x = px(0.);
-        // Shaping can combine characters across a line break opportunity, so we ignore those
-        // break opportunities that would separate them.
-        let WrapScratch {
-            glyph_starts,
-            break_indices,
-            glyphs,
-        } = scratch;
-        glyph_starts.clear();
-        glyph_starts.resize(text.len() / 64 + 1, 0);
         glyphs.clear();
         for (run_ix, run) in self.runs.iter().enumerate() {
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
-                let index = glyph.index;
-                let word = index / 64;
-                if word >= glyph_starts.len() {
-                    glyph_starts.resize(word + 1, 0);
-                }
-                glyph_starts[word] |= 1 << (index % 64);
                 // Glyphs of one cluster share a source index: only the first is a candidate.
-                if glyphs.last().is_none_or(|last| last.index != index) {
+                if glyphs.last().is_none_or(|last| last.index != glyph.index) {
                     glyphs.push(WrapGlyph {
                         boundary: WrapBoundary { run_ix, glyph_ix },
-                        index,
+                        index: glyph.index,
                         x: glyph.position.x,
                     });
                 }
             }
         }
-        let glyph_starts_at = |index: usize| {
-            glyph_starts
-                .get(index / 64)
-                .is_some_and(|word| word & (1 << (index % 64)) != 0)
-        };
-        break_indices.clear();
-        break_indices
-            .extend(LineWrapper::break_indices(text).filter(|&index| glyph_starts_at(index)));
 
         for (position, &WrapGlyph { boundary, index, x }) in glyphs.iter().enumerate() {
             let byte = text.as_bytes()[index];
@@ -660,15 +687,89 @@ impl WrappedLineLayout {
 
 /// Moves the layouts in `unused` that are held outside the cache into `cache`, and drops
 /// the rest. The two never share a key, so only the smaller map's entries are moved.
-fn keep_held_layouts<V>(
-    cache: &mut FxHashMap<Arc<CacheKey>, Arc<V>>,
-    unused: &mut FxHashMap<Arc<CacheKey>, Arc<V>>,
+fn keep_held_layouts<V: HeldLayout>(
+    cache: &mut FxHashMap<Arc<CacheKey>, V>,
+    unused: &mut FxHashMap<Arc<CacheKey>, V>,
 ) {
-    unused.retain(|_, layout| Arc::strong_count(layout) > 1);
+    unused.retain(|_, layout| layout.is_held());
     if unused.len() > cache.len() {
         std::mem::swap(cache, unused);
     }
     cache.extend(unused.drain());
+}
+
+trait HeldLayout {
+    /// Whether something outside the cache holds this layout.
+    fn is_held(&self) -> bool;
+}
+
+impl HeldLayout for Arc<WrappedLineLayout> {
+    fn is_held(&self) -> bool {
+        Arc::strong_count(self) > 1
+    }
+}
+
+impl HeldLayout for CachedLine {
+    fn is_held(&self) -> bool {
+        Arc::strong_count(&self.layout) > 1
+    }
+}
+
+/// An unwrapped line in the cache.
+struct CachedLine {
+    layout: Arc<LineLayout>,
+    /// Whether the line has been wrapped.
+    wrapped: bool,
+    /// The line's [`LineLayout::wrap_break_indices`], once it has been wrapped twice. They
+    /// are a function of the line's text and glyphs alone, which its cache key fixes, so
+    /// they serve every width the line is wrapped at for as long as it stays cached.
+    wrap_break_indices: Option<Box<[usize]>>,
+}
+
+impl CachedLine {
+    fn new(layout: Arc<LineLayout>) -> Self {
+        Self {
+            layout,
+            wrapped: false,
+            wrap_break_indices: None,
+        }
+    }
+
+    /// Wraps the line, whose text is `text`, at `wrap_width`. Most lines are wrapped at a
+    /// single width, so a line's break opportunities are only stored with it, which costs
+    /// an allocation, once it is wrapped again at another width.
+    fn wrap(
+        &mut self,
+        text: &str,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        scratch: &mut WrapScratch,
+    ) -> SmallVec<[WrapBoundary; 1]> {
+        let WrapScratch {
+            glyph_starts,
+            break_indices,
+            break_indices_line,
+            glyphs,
+        } = scratch;
+        let in_scratch = std::ptr::eq(break_indices_line.as_ptr(), Arc::as_ptr(&self.layout));
+        if !in_scratch && self.wrap_break_indices.is_none() {
+            self.layout
+                .wrap_break_indices(text, glyph_starts, break_indices);
+            *break_indices_line = Arc::downgrade(&self.layout);
+        }
+        let break_indices = match &mut self.wrap_break_indices {
+            Some(stored) => &**stored,
+            None if self.wrapped => &**self
+                .wrap_break_indices
+                .insert(Box::from(break_indices.as_slice())),
+            None => {
+                self.wrapped = true;
+                break_indices.as_slice()
+            }
+        };
+        self.layout
+            .wrap_boundaries(text, wrap_width, max_lines, break_indices, glyphs)
+    }
 }
 
 pub(crate) struct LineLayoutCache {
@@ -685,7 +786,11 @@ pub(crate) struct LineLayoutCache {
 struct WrapScratch {
     /// One bit per byte offset of the text, set where a glyph starts.
     glyph_starts: Vec<u64>,
+    /// The break opportunities computed last, for the line `break_indices_line` points to.
     break_indices: Vec<usize>,
+    /// The line `break_indices` belong to. Weak, so that it doesn't keep the line cached;
+    /// its allocation outlives it, so no other line can take its address meanwhile.
+    break_indices_line: Weak<LineLayout>,
     /// The line's glyphs in paint order, keeping only the first of consecutive glyphs
     /// that share a source index.
     glyphs: Vec<WrapGlyph>,
@@ -706,7 +811,7 @@ struct LineLayoutCacheState {
 
 #[derive(Default)]
 struct FrameCache {
-    lines: FxHashMap<Arc<CacheKey>, Arc<LineLayout>>,
+    lines: FxHashMap<Arc<CacheKey>, CachedLine>,
     wrapped_lines: FxHashMap<Arc<CacheKey>, Arc<WrappedLineLayout>>,
     used_lines: Vec<Arc<CacheKey>>,
     used_wrapped_lines: Vec<Arc<CacheKey>>,
@@ -851,17 +956,19 @@ impl LineLayoutCache {
         } else {
             drop(state);
             let text = SharedString::from(text);
-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
-            let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-                unwrapped_layout.compute_wrap_boundaries(
-                    text.as_ref(),
-                    wrap_width,
-                    max_lines,
-                    &mut self.wrap_scratch.borrow_mut(),
-                )
-            } else {
-                SmallVec::new()
-            };
+            let (unwrapped_layout, wrap_boundaries) =
+                self.with_line::<&SharedString, _>(&text, font_size, runs, None, |line| {
+                    let wrap_boundaries = match wrap_width {
+                        Some(wrap_width) => line.wrap(
+                            &text,
+                            wrap_width,
+                            max_lines,
+                            &mut self.wrap_scratch.borrow_mut(),
+                        ),
+                        None => SmallVec::new(),
+                    };
+                    (line.layout.clone(), wrap_boundaries)
+                });
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
                 wrap_boundaries,
@@ -898,6 +1005,24 @@ impl LineLayoutCache {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
+        self.with_line(text, font_size, runs, force_width, |line| {
+            line.layout.clone()
+        })
+    }
+
+    /// Calls `f` with the cached unwrapped line, laying it out if it isn't cached.
+    fn with_line<Text, R>(
+        &self,
+        text: Text,
+        font_size: Pixels,
+        runs: &[FontRun],
+        force_width: Option<Pixels>,
+        f: impl FnOnce(&mut CachedLine) -> R,
+    ) -> R
+    where
+        Text: AsRef<str>,
+        SharedString: From<Text>,
+    {
         let _font_generation = self.clear_if_font_generation_changed();
         let key = &CacheKeyRef {
             text: text.as_ref(),
@@ -908,21 +1033,17 @@ impl LineLayoutCache {
             force_width,
         } as &dyn AsCacheKeyRef;
 
-        let state = self.state.borrow();
-        if let Some(layout) = state.current_frame.lines.get(key) {
-            return layout.clone();
-        }
-        drop(state);
-
         let mut state = self.state.borrow_mut();
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
         } = &mut *state;
-        if let Some((key, layout)) = previous_frame.lines.remove_entry(key) {
-            current_frame.lines.insert(key.clone(), layout.clone());
-            current_frame.used_lines.push(key);
-            layout
+        if let Some(line) = current_frame.lines.get_mut(key) {
+            return f(line);
+        }
+
+        let (key, line) = if let Some(entry) = previous_frame.lines.remove_entry(key) {
+            entry
         } else {
             let text = SharedString::from(text);
             let mut layout = self
@@ -941,11 +1062,10 @@ impl LineLayoutCache {
                 max_lines: None,
                 force_width,
             });
-            let layout = Arc::new(layout);
-            current_frame.lines.insert(key.clone(), layout.clone());
-            current_frame.used_lines.push(key);
-            layout
-        }
+            (key, CachedLine::new(Arc::new(layout)))
+        };
+        current_frame.used_lines.push(key.clone());
+        f(current_frame.lines.entry(key).or_insert(line))
     }
 
     fn clear_if_font_generation_changed(&self) -> usize {
@@ -1610,5 +1730,94 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    #[test]
+    fn test_rewrapping_a_cached_line_matches_wrapping_it_cold() {
+        let texts = [
+            "",
+            "a",
+            "one two three four five six seven eight nine ten",
+            "averyveryverylongwordwithoutanybreakopportunityatall and then some",
+            "tabs\tand  double  spaces, commas,and-hyphens/slashes",
+            "multi-byte: caf\u{e9} na\u{ef}ve \u{4f60}\u{597d}\u{4e16}\u{754c} \u{5e9}\u{5dc}\u{5d5}\u{5dd} 🙂 👨‍👩‍👧 done",
+        ];
+        let widths = [0., 13., 40., 97.5, 400.];
+        // Wrapping each line at every width in turn finds its break opportunities left in
+        // the scratch buffer; wrapping every line at one width in turn doesn't.
+        for lines_first in [false, true] {
+            let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+            for frame in 0..3 {
+                let mut wraps = Vec::new();
+                for (text_ix, text) in texts.iter().enumerate() {
+                    for (width_ix, width) in widths.iter().enumerate() {
+                        for max_lines in [None, Some(1), Some(3)] {
+                            let order = if lines_first {
+                                (text_ix, width_ix)
+                            } else {
+                                (width_ix, text_ix)
+                            };
+                            wraps.push((order, *text, px(width + frame as f32), max_lines));
+                        }
+                    }
+                }
+                wraps.sort_by_key(|(order, ..)| *order);
+                for (_, text, wrap_width, max_lines) in wraps {
+                    let runs = [FontRun {
+                        len: text.len(),
+                        font_id: FontId(0),
+                    }];
+                    let wrap_width = Some(wrap_width);
+                    let warm =
+                        cache.layout_wrapped_line(text, px(14.), &runs, wrap_width, max_lines);
+                    let cold =
+                        LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default())
+                            .layout_wrapped_line(text, px(14.), &runs, wrap_width, max_lines);
+                    assert_eq!(
+                        warm.wrap_boundaries, cold.wrap_boundaries,
+                        "{text:?} at {wrap_width:?}, max_lines {max_lines:?}, frame {frame}",
+                    );
+                }
+                // Lines wrapped at several widths keep their break opportunities.
+                let state = cache.state.borrow();
+                assert_eq!(state.current_frame.lines.len(), texts.len());
+                assert!(
+                    state
+                        .current_frame
+                        .lines
+                        .values()
+                        .all(|line| line.wrap_break_indices.is_some())
+                );
+                drop(state);
+                cache.finish_frame();
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_line_wrapped_once_does_not_store_its_break_opportunities() {
+        let text = "one two three four five six";
+        let runs = [FontRun {
+            len: text.len(),
+            font_id: FontId(0),
+        }];
+        let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+        let cached_breaks = || {
+            let state = cache.state.borrow();
+            let line = state.current_frame.lines.values().next().unwrap();
+            line.wrap_break_indices.as_deref().map(<[usize]>::to_vec)
+        };
+
+        cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
+        assert_eq!(cached_breaks(), None);
+
+        let mut scratch = WrapScratch::default();
+        let mut expected = Vec::new();
+        cache
+            .layout_line(text, px(14.), &runs, None)
+            .wrap_break_indices(text, &mut scratch.glyph_starts, &mut expected);
+        assert!(expected.len() > 2);
+        cache.layout_wrapped_line(text, px(14.), &runs, Some(px(60.)), None);
+        assert_eq!(cached_breaks(), Some(expected));
     }
 }

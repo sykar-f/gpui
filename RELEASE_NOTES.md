@@ -58,6 +58,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: A scene keeps its recorded paint operations as plain data: clearing them no longer visits each one, and a cached view's text layers are replayed with one copy.
 - gpui: The bounds tree that assigns draw orders scans a leaf without branches, splits pages by sorting indices instead of entries, and searches each tier from its root page directly.
 - gpui: Wrapping a line finds its wrap boundaries without hashing every glyph.
+- gpui: A line wrapped at more than one width runs the Unicode line breaker once: its break opportunities are kept with the cached line from its second wrap on.
 
 ### Fixed
 
