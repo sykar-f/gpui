@@ -55,6 +55,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "key_dispatch"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "inspector_render"
 harness = false
 required-features = ["bench-support"]
