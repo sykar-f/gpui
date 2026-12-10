@@ -160,6 +160,17 @@ const ALL_SPACE_CUTS: u128 = ((1 << 95) - 1) & !1;
 /// each other, so that a cut it refuses before one of them takes few clean characters along.
 const OFTEN_KERNED_AFTER_SPACE: &[u8] = b"ATVWYFJLP\"'";
 
+/// Starts of words that fonts commonly join into a ligature or a contextual form, which
+/// `probe_space_cuts` sets after a space along with every printable character doubled and
+/// "Th", which it sets among the characters fonts often kern after a space.
+const LIGATURE_STARTS: &[&str] = &[
+    "fi", "fl", "ffi", "ffl", "fj", "ft", "fb", "fh", "fk", "th", "the", "st", "ct", "sp", "Qu",
+    "->", "=>", "<=", ">=", "!=", "</", "/*", "*/", "www", "...", "<!--",
+];
+
+/// A word that `probe_space_cuts` sets.
+type ProbeWord = SmallVec<[u8; 4]>;
+
 /// The CoreText runs that one font run of a line shapes into.
 #[derive(Default)]
 struct RunLayout {
@@ -1090,87 +1101,130 @@ impl AppleTextSystemState {
     /// glyph only after a space), so every piece but the first of a run is shaped after a
     /// space whose glyph is then left out. That still leaves what follows a cut: a font can
     /// kern a space with the next character, as Helvetica and Times do before `A`, `T` and
-    /// `Y`, which a piece ending in that space cannot know about. So the probe shapes every
-    /// printable character followed by a space on its own, then lays them all end to end as
-    /// one run, once with one space and once with two after each, in two orders, and allows a
-    /// cut before a character only where every piece next to the cut came out of the run as it
-    /// came out alone. A cut is refused on both sides of a piece that differs, since a piece
-    /// can be changed by what follows it as well as by what precedes it.
+    /// `Y`, which a piece ending in that space cannot know about. So the probe shapes words
+    /// followed by spaces on their own, then lays them all end to end as one run, and allows
+    /// a cut before a character only where every piece next to the cut came out of the run as
+    /// it came out alone. A cut is refused on both sides of a piece that differs, since a
+    /// piece can be changed by what follows it as well as by what precedes it.
     ///
-    /// The probe sees each character after a space in two contexts. What it cannot see is a
-    /// rule that reaches past the space into the words on both sides of it (kerning a space
-    /// differently by the word before it, or contextual substitutions and `kerx` state
-    /// machines spanning several glyphs on each side), or that only applies after characters
-    /// other than those the probe happens to set before it. None of the 40 macOS and bundled
-    /// fonts in the tests does, over thousands of generated lines.
+    /// It does so three times: with every printable character as a word followed by one
+    /// space, then in the reverse order followed by two, then with words of two or more
+    /// characters, every character doubled and the starts of common ligatures, so that the
+    /// space also comes before a ligature or a contextual form (`fi`, `Th`, `->`), in a third
+    /// order. That is about 315 small CoreText lines, once per font and size. What it cannot
+    /// see is a rule that reaches further past the space into the words on both sides of it,
+    /// or that only applies after or before characters other than those it sets there. A
+    /// font whose probed words come out of the run with other glyphs than alone, not only
+    /// moved, has such rules (Commit Mono picks the glyphs of `--` by the words beyond the
+    /// next space), so it isn't cut at all. None of the 40 macOS and bundled fonts in the
+    /// tests is, over thousands of generated lines, and `cache_run_layouts` stops cutting a
+    /// font and size whose pieces come out differently in two contexts.
     fn probe_space_cuts(&mut self, font_id: FontId, font_size: Pixels) -> u128 {
-        let order = OFTEN_KERNED_AFTER_SPACE
-            .iter()
-            .copied()
-            .chain((b'!'..=b'~').filter(|byte| !OFTEN_KERNED_AFTER_SPACE.contains(byte)))
+        let kerned = OFTEN_KERNED_AFTER_SPACE;
+        let others = (b'!'..=b'~')
+            .filter(|byte| !kerned.contains(byte))
             .collect::<SmallVec<[u8; 96]>>();
+        let single = kerned
+            .iter()
+            .chain(&others)
+            .map(|&byte| ProbeWord::from_slice(&[byte]))
+            .collect::<Vec<_>>();
+        let mut reversed = single.clone();
+        reversed.reverse();
+        // Ligature starts, then the other characters doubled in steps of 7, which is prime to
+        // their count, so that each follows a third neighbour, then the often kerned ones,
+        // with "Th" among them. A word refused before a kerned one takes its first character
+        // along, so "~~" goes before them, as `~` goes before `A` in the first order.
+        let doubled = |byte: u8| ProbeWord::from_slice(&[byte, byte]);
+        let longer = LIGATURE_STARTS
+            .iter()
+            .map(|word| ProbeWord::from_slice(word.as_bytes()))
+            .chain(
+                (0..others.len())
+                    .map(|ix| others[ix * 7 % others.len()])
+                    .filter(|&byte| byte != b'~')
+                    .map(doubled),
+            )
+            .chain([doubled(b'~')])
+            .chain(kerned.iter().flat_map(|&byte| {
+                let th = (byte == b'T').then(|| ProbeWord::from_slice(b"Th"));
+                std::iter::once(doubled(byte)).chain(th)
+            }))
+            .collect::<Vec<_>>();
         let mut cuts = ALL_SPACE_CUTS;
-        let mut first = SmallVec::new();
-        for (spaces, reversed) in [(" ", false), ("  ", true)] {
-            let mut units = order.clone();
-            if reversed {
-                units.reverse();
-            }
-            // Set the last piece first as well, so that the first is tested after a space.
-            units.insert(0, *units.last().unwrap());
-
-            // Every piece but the first follows a space.
-            let mut after_space = vec![SmallVec::<[ProbeGlyph; 4]>::new(); 95];
-            let mut piece = String::new();
-            for (ix, &byte) in units.iter().enumerate() {
-                piece.clear();
-                piece.push(byte as char);
-                piece.push_str(spaces);
-                let Some(glyphs) = self.probe_glyphs(&piece, font_id, font_size, ix > 0) else {
-                    return 0;
-                };
-                if ix > 0 {
-                    after_space[(byte - b' ') as usize] = glyphs;
-                } else {
-                    first = glyphs;
-                }
-            }
-            let mut text = String::with_capacity(units.len() * (1 + spaces.len()));
-            for &byte in &units {
-                text.push(byte as char);
-                text.push_str(spaces);
-            }
-            let Some(glyphs) = self.probe_glyphs(&text, font_id, font_size, false) else {
-                return 0;
-            };
-            let mut glyphs = glyphs.into_iter().peekable();
-            let piece_len = 1 + spaces.len();
-            for (ix, &byte) in units.iter().enumerate() {
-                let (start, end) = (ix * piece_len, (ix + 1) * piece_len);
-                let expected = if ix == 0 {
-                    &first
-                } else {
-                    &after_space[(byte - b' ') as usize]
-                };
-                let mut matches = true;
-                let mut count = 0;
-                while let Some(glyph) = glyphs.next_if(|glyph| glyph.index < end) {
-                    let relative = ProbeGlyph {
-                        index: glyph.index.wrapping_sub(start),
-                        ..glyph
-                    };
-                    matches &= glyph.index >= start && expected.get(count) == Some(&relative);
-                    count += 1;
-                }
-                if !matches || count != expected.len() {
-                    cuts &= !(1 << (byte - b' '));
-                    if let Some(&next) = units.get(ix + 1) {
-                        cuts &= !(1 << (next - b' '));
-                    }
-                }
+        for (words, spaces) in [(single, " "), (reversed, "  "), (longer, " ")] {
+            match self.probe_words(words, spaces, font_id, font_size) {
+                Some(allowed) => cuts &= allowed,
+                None => return 0,
             }
         }
         cuts
+    }
+
+    /// The cuts that one pass of `probe_space_cuts` allows, setting `words` each followed by
+    /// `spaces`, or `None` if CoreText shaped one of them in a way no cut can follow.
+    fn probe_words(
+        &mut self,
+        mut words: Vec<ProbeWord>,
+        spaces: &str,
+        font_id: FontId,
+        font_size: Pixels,
+    ) -> Option<u128> {
+        // Set the last word first as well, so that the first is tested after a space.
+        words.insert(0, words.last()?.clone());
+        let mut piece = String::new();
+        let mut text = String::new();
+        let mut alone = Vec::with_capacity(words.len());
+        for (ix, word) in words.iter().enumerate() {
+            piece.clear();
+            piece.extend(word.iter().map(|&byte| byte as char));
+            piece.push_str(spaces);
+            text.push_str(&piece);
+            // Every word but the first follows a space.
+            alone.push(self.probe_glyphs(&piece, font_id, font_size, ix > 0)?);
+        }
+        let glyphs = self.probe_glyphs(&text, font_id, font_size, false)?;
+        let mut glyphs = glyphs.into_iter().peekable();
+        let mut cuts = ALL_SPACE_CUTS;
+        let mut start = 0;
+        for (ix, (word, expected)) in words.iter().zip(&alone).enumerate() {
+            let end = start + word.len() + spaces.len();
+            let mut matches = true;
+            let mut substituted = false;
+            let mut count = 0;
+            while let Some(glyph) = glyphs.next_if(|glyph| glyph.index < end) {
+                let relative = ProbeGlyph {
+                    index: glyph.index.wrapping_sub(start),
+                    ..glyph
+                };
+                match expected.get(count) {
+                    Some(alone) if glyph.index >= start && *alone == relative => {}
+                    Some(alone)
+                        if glyph.index >= start
+                            && (alone.font_id, alone.id, alone.index)
+                                == (relative.font_id, relative.id, relative.index) =>
+                    {
+                        matches = false;
+                    }
+                    _ => substituted = true,
+                }
+                count += 1;
+            }
+            // Kerning moves the glyphs next to a space. A font that sets other glyphs for a
+            // word by what is on the other side of a space has contextual rules that reach
+            // past it, which no set of probed words bounds, so it isn't cut at all.
+            if substituted || count != expected.len() {
+                return Some(0);
+            }
+            if !matches {
+                cuts &= !(1 << (word[0] - b' '));
+                if let Some(next) = words.get(ix + 1) {
+                    cuts &= !(1 << (next[0] - b' '));
+                }
+            }
+            start = end;
+        }
+        Some(cuts)
     }
 
     /// The glyphs of text in one font shaped on its own or after a space (whose glyph is
@@ -2732,6 +2786,11 @@ mod tests {
         }
         state.space_cuts(ids[0].1, px(10.5));
         assert_eq!(state.space_cuts.len(), 1);
+
+        // Three passes of about a hundred words, each word alone and all in one line.
+        let lines = state.stats.probe_lines;
+        state.space_cuts(ids[0].1, px(12.5));
+        assert_eq!(state.stats.probe_lines - lines, 315);
     }
 
     #[test]
@@ -3175,6 +3234,35 @@ mod tests {
         drop(compose);
         let cuts = state.space_cuts(zapfino, px(16.));
         assert_eq!(cut_positions("$10 the end", cuts), [4, 8]);
+    }
+
+    /// Commit Mono picks the glyphs of `->`, `--` and other pairs of punctuation by the
+    /// words around them, past the spaces, which a probe of words of one character can't
+    /// see: cutting where it allowed sets them wrong. Its probed words come out with other
+    /// glyphs in the run than alone, so it isn't cut at all. Commit Mono isn't part of
+    /// macOS, so this test only runs where it is installed.
+    #[test]
+    fn test_space_cuts_probe_words_of_several_characters() {
+        let fonts = AppleTextSystem::new();
+        let Ok(font_id) = fonts.font_id(&font("CommitMono")) else {
+            eprintln!("Commit Mono isn't installed");
+            return;
+        };
+        let mut state = fonts.0.write();
+        for size in [11., 14., 24.] {
+            // Cuts that words of one character allow, before the digits after `->` and `--`.
+            let text = "1 -> 2 -- 3 ++ 4";
+            let whole = state.probe_glyphs(text, font_id, px(size), false).unwrap();
+            for cut in [5, 10] {
+                let composed = compose_pieces(&mut state, text, font_id, px(size), &[cut], true);
+                assert_ne!(
+                    composed.as_slice(),
+                    whole.as_slice(),
+                    "{size}: cut at {cut}"
+                );
+            }
+            assert_eq!(state.space_cuts(font_id, px(size)), 0, "{size}");
+        }
     }
 
     /// A font and size that the probe misjudged, here Helvetica allowed a cut before the `A`
