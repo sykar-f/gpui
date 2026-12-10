@@ -1182,6 +1182,9 @@ pub(crate) struct Frame {
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
+    /// The event type each of `mouse_listeners` takes, at the same index, so dispatch skips
+    /// the listeners of other event types without calling them.
+    pub(crate) mouse_listener_types: Vec<TypeId>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
@@ -1240,6 +1243,7 @@ impl Frame {
             element_states: FxHashMap::default(),
             accessed_element_states: Vec::new(),
             mouse_listeners: Vec::new(),
+            mouse_listener_types: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
@@ -1268,6 +1272,7 @@ impl Frame {
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
+        self.mouse_listener_types.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
         self.input_handlers.clear();
@@ -5081,6 +5086,10 @@ impl Window {
                 .iter_mut()
                 .map(|listener| listener.take()),
         );
+        self.next_frame.mouse_listener_types.extend_from_slice(
+            &self.rendered_frame.mouse_listener_types
+                [range.start.mouse_listeners_index..range.end.mouse_listeners_index],
+        );
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
                 ..range.end.accessed_element_states_index]
@@ -6900,6 +6909,9 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        self.next_frame
+            .mouse_listener_types
+            .push(TypeId::of::<Event>());
         self.next_frame.mouse_listeners.push(Some(Box::new(
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                 if let Some(event) = event.downcast_ref() {
@@ -7415,10 +7427,17 @@ impl Window {
         }
 
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
+        let mouse_listener_types = mem::take(&mut self.rendered_frame.mouse_listener_types);
+        // A listener only handles the event type it was registered for, so the others are
+        // skipped without the indirect call that would find that out.
+        let event_type = Any::type_id(event);
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
-        for listener in &mut mouse_listeners {
+        for (listener, listener_type) in mouse_listeners.iter_mut().zip(&mouse_listener_types) {
+            if *listener_type != event_type {
+                continue;
+            }
             let listener = listener.as_mut().unwrap();
             listener(event, DispatchPhase::Capture, self, cx);
             if !cx.propagate_event {
@@ -7428,7 +7447,12 @@ impl Window {
 
         // Bubble phase, where most normal handlers do their work.
         if cx.propagate_event {
-            for listener in mouse_listeners.iter_mut().rev() {
+            for (listener, listener_type) in
+                mouse_listeners.iter_mut().zip(&mouse_listener_types).rev()
+            {
+                if *listener_type != event_type {
+                    continue;
+                }
                 let listener = listener.as_mut().unwrap();
                 listener(event, DispatchPhase::Bubble, self, cx);
                 if !cx.propagate_event {
@@ -7438,6 +7462,7 @@ impl Window {
         }
 
         self.rendered_frame.mouse_listeners = mouse_listeners;
+        self.rendered_frame.mouse_listener_types = mouse_listener_types;
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
@@ -13023,5 +13048,133 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+#[cfg(test)]
+mod mouse_listener_tests {
+    use crate::{
+        AppContext as _, Context, DispatchPhase, Entity, IntoElement, Modifiers, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PlatformInput, Render,
+        StyleRefinement, Styled as _, TestAppContext, Window, canvas, div, point, px,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    /// A canvas registering one listener of each mouse event type, logging its calls.
+    fn listeners(name: &'static str, log: &Log) -> impl IntoElement {
+        let log = log.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                fn entry(name: &str, event: &str, phase: DispatchPhase) -> String {
+                    format!("{name} {event} {phase:?}")
+                }
+                let down = log.clone();
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
+                    down.borrow_mut().push(entry(name, "down", phase))
+                });
+                let moved = log.clone();
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
+                    moved.borrow_mut().push(entry(name, "move", phase))
+                });
+                let up = log.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+                    up.borrow_mut().push(entry(name, "up", phase))
+                });
+            },
+        )
+        .size(px(10.))
+    }
+
+    struct Leaf {
+        log: Log,
+    }
+
+    impl Render for Leaf {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(listeners("leaf", &self.log))
+        }
+    }
+
+    struct Root {
+        leaf: Entity<Leaf>,
+        log: Log,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(listeners("before", &self.log))
+                .child(
+                    self.leaf
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(10.))),
+                )
+                .child(listeners("after", &self.log))
+        }
+    }
+
+    /// Each event reaches exactly the listeners of its type, front to back in the capture
+    /// phase and back to front in the bubble phase, also when some of them were painted by a
+    /// cached view on an earlier frame.
+    #[gpui::test]
+    fn test_mouse_events_reach_only_listeners_of_their_type(cx: &mut TestAppContext) {
+        let log = Log::default();
+        let (root, cx) = cx.add_window_view(|_, cx| Root {
+            leaf: cx.new(|_| Leaf { log: log.clone() }),
+            log: log.clone(),
+        });
+        cx.run_until_parked();
+
+        let position = point(px(5.), px(5.));
+        let events = [
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+        ];
+        let expected = ["move", "down", "up"]
+            .into_iter()
+            .flat_map(|event| {
+                ["before", "leaf", "after"]
+                    .into_iter()
+                    .map(move |name| format!("{name} {event} Capture"))
+                    .chain(
+                        ["after", "leaf", "before"]
+                            .into_iter()
+                            .map(move |name| format!("{name} {event} Bubble")),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        for frame in 0..3 {
+            if frame > 0 {
+                // Redraw the root only, so the leaf's listeners come from the cache.
+                cx.update(|_, cx| root.update(cx, |_, cx| cx.notify()));
+                cx.run_until_parked();
+            }
+            log.borrow_mut().clear();
+            for event in events.clone() {
+                cx.update(|window, cx| window.dispatch_event(event, cx));
+            }
+            assert_eq!(*log.borrow(), expected, "frame {frame}");
+        }
     }
 }
