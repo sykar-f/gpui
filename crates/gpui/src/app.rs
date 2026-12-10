@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     ffi::OsString,
     marker::PhantomData,
-    mem::{self, DropGuard},
+    mem::DropGuard,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -3453,18 +3453,13 @@ impl App {
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
     pub fn notify(&mut self, entity_id: EntityId) {
-        let window_invalidators = mem::take(
-            self.window_invalidators_by_entity
-                .entry(entity_id)
-                .or_default(),
-        );
-
-        // `window_invalidators_by_entity` is monotonic, so an entry alone
-        // doesn't mean the window is currently rendering the entity. Filter
-        // through `tracked_entities` to keep invalidation tight to windows
-        // that actually display this entity right now.
-        let live_invalidators: SmallVec<[WindowInvalidator; 2]> = window_invalidators
-            .iter()
+        // Filter through `tracked_entities` to keep invalidation tight to
+        // windows that display this entity right now.
+        let live_invalidators: SmallVec<[WindowInvalidator; 2]> = self
+            .window_invalidators_by_entity
+            .get(&entity_id)
+            .into_iter()
+            .flatten()
             .filter(|(window_id, _)| {
                 self.tracked_entities
                     .get(window_id)
@@ -3483,9 +3478,6 @@ impl App {
                 invalidator.invalidate_view(entity_id, self);
             }
         }
-
-        self.window_invalidators_by_entity
-            .insert(entity_id, window_invalidators);
     }
 
     /// Returns the name for this [`App`].
@@ -4376,6 +4368,157 @@ mod test {
 
         let (_, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
+    }
+
+    struct Model;
+
+    /// A view that reads `model` while rendering, when `reads` is set.
+    struct Reader {
+        model: crate::Entity<Model>,
+        reads: Rc<Cell<bool>>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Reader {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            if self.reads.get() {
+                self.model.read(cx);
+            }
+            Empty
+        }
+    }
+
+    fn add_reader(
+        cx: &mut TestAppContext,
+        model: &crate::Entity<Model>,
+    ) -> (crate::WindowHandle<Reader>, Rc<Cell<bool>>, Rc<Cell<usize>>) {
+        let reads = Rc::new(Cell::new(true));
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let model = model.clone();
+            let reads = reads.clone();
+            let renders = renders.clone();
+            move |_, _| Reader {
+                model,
+                reads,
+                renders,
+            }
+        });
+        cx.run_until_parked();
+        (window, reads, renders)
+    }
+
+    fn notify(cx: &mut TestAppContext, model: &crate::Entity<Model>) {
+        cx.update(|cx| model.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+    }
+
+    fn redraw(cx: &mut TestAppContext, window: crate::WindowHandle<Reader>) {
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn test_entity_read_by_a_view_stays_tracked_while_it_is_read(cx: &mut TestAppContext) {
+        let model = cx.new(|_| Model);
+        let (window, reads, renders) = add_reader(cx, &model);
+
+        // Frames that read the same entities keep it tracked, however many.
+        for _ in 0..20 {
+            redraw(cx, window);
+        }
+        let before = renders.get();
+        notify(cx, &model);
+        assert_eq!(
+            renders.get(),
+            before + 1,
+            "a read entity redraws its window"
+        );
+        for _ in 0..5 {
+            let before = renders.get();
+            notify(cx, &model);
+            assert_eq!(renders.get(), before + 1);
+        }
+
+        // A frame that doesn't read it stops tracking it.
+        reads.set(false);
+        redraw(cx, window);
+        let before = renders.get();
+        notify(cx, &model);
+        assert_eq!(
+            renders.get(),
+            before,
+            "an entity no longer read redraws nothing"
+        );
+        cx.read(|cx| {
+            assert!(
+                !cx.window_invalidators_by_entity
+                    .get(&model.entity_id())
+                    .is_some_and(|windows| windows.contains_key(&window.window_id()))
+            );
+        });
+
+        // Reading it again tracks it again.
+        reads.set(true);
+        redraw(cx, window);
+        let before = renders.get();
+        notify(cx, &model);
+        assert_eq!(renders.get(), before + 1);
+    }
+
+    #[gpui::test]
+    fn test_entity_read_by_two_windows_invalidates_the_windows_that_read_it(
+        cx: &mut TestAppContext,
+    ) {
+        let model = cx.new(|_| Model);
+        let (first, first_reads, first_renders) = add_reader(cx, &model);
+        let (second, _, second_renders) = add_reader(cx, &model);
+        for _ in 0..3 {
+            redraw(cx, first);
+            redraw(cx, second);
+        }
+
+        let (first_before, second_before) = (first_renders.get(), second_renders.get());
+        notify(cx, &model);
+        assert_eq!(first_renders.get(), first_before + 1);
+        assert_eq!(second_renders.get(), second_before + 1);
+
+        first_reads.set(false);
+        redraw(cx, first);
+        let (first_before, second_before) = (first_renders.get(), second_renders.get());
+        notify(cx, &model);
+        assert_eq!(
+            first_renders.get(),
+            first_before,
+            "the first window no longer reads it"
+        );
+        assert_eq!(second_renders.get(), second_before + 1);
+        cx.read(|cx| {
+            assert_eq!(
+                cx.current_window_by_entity.get(&model.entity_id()),
+                Some(&second.window_id())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_notifying_an_entity_no_window_reads_records_nothing(cx: &mut TestAppContext) {
+        let model = cx.new(|_| Model);
+        let observed = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let observed = observed.clone();
+            cx.observe(&model, move |_, _| observed.set(observed.get() + 1))
+                .detach();
+        });
+        notify(cx, &model);
+        assert_eq!(observed.get(), 1, "observers still run");
+        cx.read(|cx| {
+            assert!(
+                !cx.window_invalidators_by_entity
+                    .contains_key(&model.entity_id())
+            );
+        });
     }
 
     struct Released;
