@@ -1246,6 +1246,59 @@ pub(crate) struct PrepaintStateIndex {
     line_layout_index: LineLayoutIndex,
 }
 
+/// Where `index`, recorded inside `start..=end`, is once that range has been copied to
+/// `new_start`.
+fn rebase_index(index: usize, start: usize, end: usize, new_start: usize) -> Option<usize> {
+    (start..=end)
+        .contains(&index)
+        .then(|| index - start + new_start)
+}
+
+impl PrepaintStateIndex {
+    /// Where this index, recorded inside `old`, is once `reuse_prepaint` has replayed
+    /// `old` starting at `new_start`, or `None` if it isn't inside `old`. Replaying copies
+    /// each of the frame's prepaint buffers range by range, in order.
+    pub(crate) fn rebased(&self, old: &Range<Self>, new_start: &Self) -> Option<Self> {
+        let (start, end) = (&old.start, &old.end);
+        Some(Self {
+            hitboxes_index: rebase_index(
+                self.hitboxes_index,
+                start.hitboxes_index,
+                end.hitboxes_index,
+                new_start.hitboxes_index,
+            )?,
+            tooltips_index: rebase_index(
+                self.tooltips_index,
+                start.tooltips_index,
+                end.tooltips_index,
+                new_start.tooltips_index,
+            )?,
+            deferred_draws_index: rebase_index(
+                self.deferred_draws_index,
+                start.deferred_draws_index,
+                end.deferred_draws_index,
+                new_start.deferred_draws_index,
+            )?,
+            dispatch_tree_index: rebase_index(
+                self.dispatch_tree_index,
+                start.dispatch_tree_index,
+                end.dispatch_tree_index,
+                new_start.dispatch_tree_index,
+            )?,
+            accessed_element_states_index: rebase_index(
+                self.accessed_element_states_index,
+                start.accessed_element_states_index,
+                end.accessed_element_states_index,
+                new_start.accessed_element_states_index,
+            )?,
+            line_layout_index: self.line_layout_index.rebased(
+                &(start.line_layout_index.clone()..end.line_layout_index.clone()),
+                &new_start.line_layout_index,
+            )?,
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
@@ -1260,7 +1313,111 @@ pub(crate) struct PaintIndex {
     painted_images_index: usize,
 }
 
+impl PaintIndex {
+    /// Where this index, recorded inside `old`, is once `reuse_paint` has replayed `old`
+    /// starting at `new_start`, or `None` if it isn't inside `old`. Replaying copies each
+    /// of the frame's paint buffers range by range, in order; the scene keeps one paint
+    /// operation per replayed operation.
+    pub(crate) fn rebased(&self, old: &Range<Self>, new_start: &Self) -> Option<Self> {
+        let (start, end) = (&old.start, &old.end);
+        Some(Self {
+            scene_index: rebase_index(
+                self.scene_index,
+                start.scene_index,
+                end.scene_index,
+                new_start.scene_index,
+            )?,
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: rebase_index(
+                self.debug_bounds_index,
+                start.debug_bounds_index,
+                end.debug_bounds_index,
+                new_start.debug_bounds_index,
+            )?,
+            mouse_listeners_index: rebase_index(
+                self.mouse_listeners_index,
+                start.mouse_listeners_index,
+                end.mouse_listeners_index,
+                new_start.mouse_listeners_index,
+            )?,
+            input_handlers_index: rebase_index(
+                self.input_handlers_index,
+                start.input_handlers_index,
+                end.input_handlers_index,
+                new_start.input_handlers_index,
+            )?,
+            cursor_styles_index: rebase_index(
+                self.cursor_styles_index,
+                start.cursor_styles_index,
+                end.cursor_styles_index,
+                new_start.cursor_styles_index,
+            )?,
+            accessed_element_states_index: rebase_index(
+                self.accessed_element_states_index,
+                start.accessed_element_states_index,
+                end.accessed_element_states_index,
+                new_start.accessed_element_states_index,
+            )?,
+            tab_handle_index: rebase_index(
+                self.tab_handle_index,
+                start.tab_handle_index,
+                end.tab_handle_index,
+                new_start.tab_handle_index,
+            )?,
+            line_layout_index: self.line_layout_index.rebased(
+                &(start.line_layout_index.clone()..end.line_layout_index.clone()),
+                &new_start.line_layout_index,
+            )?,
+            painted_images_index: rebase_index(
+                self.painted_images_index,
+                start.painted_images_index,
+                end.painted_images_index,
+                new_start.painted_images_index,
+            )?,
+        })
+    }
+}
+
+/// The positions of cached view states among the element states accessed from `start`
+/// on, relative to `start`.
+fn view_states_from(
+    accessed_element_states: &[(GlobalElementId, TypeId)],
+    start: usize,
+) -> SmallVec<[u32; 2]> {
+    let view_state_type = crate::view::view_element_state_type_id();
+    accessed_element_states[start..]
+        .iter()
+        .enumerate()
+        .filter(|(_, key)| key.1 == view_state_type)
+        .map(|(offset, _)| offset as u32)
+        .collect()
+}
+
 impl Frame {
+    /// Calls `f` with the state of each cached view whose element state key was
+    /// accessed in `accessed`, at `offsets` from its start if they are known, and is
+    /// still in this frame.
+    fn for_each_view_state(
+        &mut self,
+        accessed: Range<usize>,
+        offsets: Option<&[u32]>,
+        mut f: impl FnMut(&mut dyn Any),
+    ) {
+        let offsets = match offsets {
+            Some(offsets) => SmallVec::from_slice(offsets),
+            None => view_states_from(
+                &self.accessed_element_states[..accessed.end],
+                accessed.start,
+            ),
+        };
+        for offset in offsets {
+            let key = &self.accessed_element_states[accessed.start + offset as usize];
+            if let Some(state) = self.element_states.get_mut(key) {
+                f(state.inner.as_mut());
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         self.debug_bounds.insert(selector.clone(), bounds);
@@ -1771,6 +1928,10 @@ pub struct Window {
     pub(crate) dirty_views: FxHashSet<EntityId>,
     /// The cached views that read each entity during their last draw.
     pub(crate) entity_readers: Rc<RefCell<crate::view::EntityReaders>>,
+    /// Counts the frames drawn, so that `rendered_frame` is frame `rendered_frame_index`
+    /// and `next_frame` the one after. Cached views record which frame their recorded
+    /// ranges index.
+    pub(crate) rendered_frame_index: u64,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -3019,6 +3180,7 @@ impl Window {
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
             entity_readers: Rc::default(),
+            rendered_frame_index: 0,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -4567,6 +4729,7 @@ impl Window {
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        self.rendered_frame_index += 1;
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
@@ -5016,7 +5179,7 @@ impl Window {
                             .iter()
                             .copied(),
                     );
-                    self.reuse_prepaint(prepaint_range);
+                    self.reuse_prepaint(prepaint_range, None);
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -5063,7 +5226,7 @@ impl Window {
                 });
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
+                self.reuse_paint(deferred_draw.paint_range.clone(), None);
             }
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
@@ -5090,7 +5253,36 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+    /// The positions of the cached view states accessed in `next_frame` since `start`,
+    /// relative to it: the cached views drawn inside a range that begins there.
+    pub(crate) fn view_states_since_prepaint(
+        &self,
+        start: &PrepaintStateIndex,
+    ) -> SmallVec<[u32; 2]> {
+        view_states_from(
+            &self.next_frame.accessed_element_states,
+            start.accessed_element_states_index,
+        )
+    }
+
+    /// Like `view_states_since_prepaint`, for a paint range.
+    pub(crate) fn view_states_since_paint(&self, start: &PaintIndex) -> SmallVec<[u32; 2]> {
+        view_states_from(
+            &self.next_frame.accessed_element_states,
+            start.accessed_element_states_index,
+        )
+    }
+
+    /// Replays `range` of the rendered frame's prepaint into the next frame.
+    /// `nested_view_states` are the positions of the cached views inside the range, as
+    /// `view_states_since_prepaint` returned them when the range was recorded, or `None`
+    /// to look for them.
+    pub(crate) fn reuse_prepaint(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        nested_view_states: Option<&[u32]>,
+    ) {
+        let new_start = self.prepaint_index();
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -5112,8 +5304,9 @@ impl Window {
                 .iter()
                 .map(|(id, type_id)| (id.clone(), *type_id)),
         );
-        self.text_system
-            .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+        self.text_system.reuse_layouts(
+            range.start.line_layout_index.clone()..range.end.line_layout_index.clone(),
+        );
 
         let reused_subtree = self.next_frame.dispatch_tree.reuse_subtree(
             range.start.dispatch_tree_index..range.end.dispatch_tree_index,
@@ -5145,6 +5338,22 @@ impl Window {
                     accessed_entities: deferred_draw.accessed_entities.clone(),
                 }),
         );
+
+        // The cached views inside the replayed range weren't visited: what they recorded
+        // now lies where the range was copied to.
+        let rendered_frame_index = self.rendered_frame_index;
+        self.rendered_frame.for_each_view_state(
+            range.start.accessed_element_states_index..range.end.accessed_element_states_index,
+            nested_view_states,
+            |state| {
+                crate::view::rebase_replayed_prepaint(
+                    state,
+                    rendered_frame_index,
+                    &range,
+                    &new_start,
+                )
+            },
+        );
     }
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
@@ -5162,7 +5371,14 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+    /// Replays `range` of the rendered frame's paint into the next frame;
+    /// `nested_view_states` as for `reuse_prepaint`.
+    pub(crate) fn reuse_paint(
+        &mut self,
+        range: Range<PaintIndex>,
+        nested_view_states: Option<&[u32]>,
+    ) {
+        let new_start = self.paint_index();
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -5204,8 +5420,9 @@ impl Window {
                 [range.start.tab_handle_index..range.end.tab_handle_index],
         );
 
-        self.text_system
-            .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+        self.text_system.reuse_layouts(
+            range.start.line_layout_index.clone()..range.end.line_layout_index.clone(),
+        );
         self.next_frame.scene.replay(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
@@ -5213,6 +5430,15 @@ impl Window {
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
+        );
+
+        let rendered_frame_index = self.rendered_frame_index;
+        self.rendered_frame.for_each_view_state(
+            range.start.accessed_element_states_index..range.end.accessed_element_states_index,
+            nested_view_states,
+            |state| {
+                crate::view::rebase_replayed_paint(state, rendered_frame_index, &range, &new_start)
+            },
         );
     }
 
@@ -9002,8 +9228,9 @@ impl Window {
 
     /// Takes the state from this frame's map, where an earlier access in this frame put
     /// it, or else from the last frame's, and records the access in
-    /// `accessed_element_states` unless an earlier access in this frame did. Returns where
-    /// the access is recorded.
+    /// `accessed_element_states` unless an earlier access in this frame did. A cached
+    /// view's state is the exception: each of its accesses is recorded. Returns where the
+    /// access is recorded.
     ///
     /// A cached view reuses an element's prepaint and paint together, and with them the
     /// accesses recorded in either, so one record per key and frame carries the state of
@@ -9018,10 +9245,13 @@ impl Window {
         let accessed = &mut self.next_frame.accessed_element_states;
         let state = match self.next_frame.element_states.remove(&key) {
             Some(state) => {
-                // A transaction rolled back since may have dropped the record.
-                if accessed
-                    .get(state.accessed_index)
-                    .is_some_and(|recorded| *recorded == key)
+                // A transaction rolled back since may have dropped the record. A cached
+                // view's state is recorded on every access: the cached views around it
+                // find it by its record in their prepaint range and in their paint range.
+                if state_type != crate::view::view_element_state_type_id()
+                    && accessed
+                        .get(state.accessed_index)
+                        .is_some_and(|recorded| *recorded == key)
                 {
                     return (key, state.accessed_index, Some(state));
                 }

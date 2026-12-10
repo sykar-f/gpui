@@ -1307,6 +1307,41 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_index: usize,
 }
 
+impl LineLayoutIndex {
+    /// Where this index, recorded inside `old`, is once `old` has been replayed by
+    /// `reuse_layouts` starting at `new_start`, or `None` if it isn't inside `old`.
+    ///
+    /// A range replayed across a font change isn't copied, and neither will an index
+    /// recorded inside it be, so such an index is kept as it is.
+    pub(crate) fn rebased(&self, old: &std::ops::Range<Self>, new_start: &Self) -> Option<Self> {
+        if self.font_generation != old.start.font_generation
+            || old.start.font_generation != new_start.font_generation
+        {
+            return Some(self.clone());
+        }
+        let rebase = |index: usize, start: usize, end: usize, new_start: usize| {
+            (start..=end)
+                .contains(&index)
+                .then(|| index - start + new_start)
+        };
+        Some(Self {
+            font_generation: self.font_generation,
+            lines_index: rebase(
+                self.lines_index,
+                old.start.lines_index,
+                old.end.lines_index,
+                new_start.lines_index,
+            )?,
+            wrapped_lines_index: rebase(
+                self.wrapped_lines_index,
+                old.start.wrapped_lines_index,
+                old.end.wrapped_lines_index,
+                new_start.wrapped_lines_index,
+            )?,
+        })
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,

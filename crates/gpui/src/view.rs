@@ -9,9 +9,8 @@ use anyhow::Result;
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use refineable::Refineable;
 use smallvec::SmallVec;
-use std::mem;
 use std::{
-    any::{TypeId, type_name},
+    any::{Any, TypeId, type_name},
     cell::RefCell,
     fmt,
     ops::Range,
@@ -44,8 +43,12 @@ impl AnyView {
     /// Embed this view as a cached [`ViewElement`] laid out at `style`.
     ///
     /// The rendered subtree is recycled from the previous frame unless
-    /// [Context::notify] was called on the backing entity since it was rendered
-    /// (or [Window::refresh] is called, which ignores caching).
+    /// [Context::notify] was called since it was rendered on the backing entity,
+    /// on a view drawn inside it, or on an entity it read while it was drawn, or
+    /// unless what it inherits from where it is drawn changed (bounds, content
+    /// mask, text style, opacity, rem size). [Window::refresh] ignores caching.
+    /// A cached view inside another one is recycled when the outer one is drawn
+    /// again, if it didn't change.
     pub fn cached(self, style: StyleRefinement) -> ViewElement<AnyView> {
         self.into_element().cached(style)
     }
@@ -252,8 +255,11 @@ impl<T: Render> View for Entity<T> {
 impl<T: Render> Entity<T> {
     /// Embed this entity as a cached [`ViewElement`] laid out at `style`.
     ///
-    /// The rendered subtree is reused until the entity is notified (or the
-    /// cached bounds / text style change). Caching requires a definite size:
+    /// The rendered subtree is reused until the entity, a view drawn inside it, or
+    /// an entity it read while it was drawn is notified, or what it inherits from
+    /// where it is drawn changes (bounds, content mask, text style, opacity, rem
+    /// size). A cached view inside another one is reused when the outer one is
+    /// drawn again, if it didn't change. Caching requires a definite size:
     /// a cached view is laid out from `style` and is *not* measured from its
     /// contents. Use [`ViewElement::new`] (or `.child(entity)`) for the
     /// uncached case.
@@ -318,6 +324,17 @@ impl<V: View> ViewElement<V> {
 struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
+    /// The frames whose buffers `prepaint_range` and `paint_range` index. The ranges can
+    /// only be replayed from the frame drawn last. When an ancestor's ranges are replayed
+    /// without visiting the view, they are moved along with the copy (see
+    /// `rebase_replayed_prepaint`); a range that couldn't be is marked `STALE_FRAME`.
+    prepaint_frame: u64,
+    paint_frame: u64,
+    /// Where the states of the cached views drawn inside this one are among the element
+    /// states its prepaint and paint accessed, so that replaying it rebases them without
+    /// looking for them.
+    nested_in_prepaint: SmallVec<[u32; 2]>,
+    nested_in_paint: SmallVec<[u32; 2]>,
     cache_key: ViewElementCacheKey,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
@@ -331,6 +348,66 @@ struct ViewElementState {
     /// That group belongs to an ancestor, which is always drawn again when the view is
     /// visited, so the hitbox id the view's listeners and styles captured would be stale.
     reads_ancestor_group: bool,
+}
+
+const STALE_FRAME: u64 = u64::MAX;
+
+pub(crate) fn view_element_state_type_id() -> TypeId {
+    TypeId::of::<ViewElementState>()
+}
+
+/// Moves the prepaint range of a cached view inside a range `reuse_prepaint` replayed
+/// from the rendered frame to where the copy put it.
+pub(crate) fn rebase_replayed_prepaint(
+    state: &mut dyn Any,
+    rendered_frame: u64,
+    replayed: &Range<PrepaintStateIndex>,
+    new_start: &PrepaintStateIndex,
+) {
+    let Some(Some(state)) = state.downcast_mut::<Option<ViewElementState>>() else {
+        return;
+    };
+    // Only ranges into the rendered frame were copied; one already moved this frame,
+    // such as a view replayed twice, must not move again.
+    if state.prepaint_frame != rendered_frame {
+        return;
+    }
+    match (
+        state.prepaint_range.start.rebased(replayed, new_start),
+        state.prepaint_range.end.rebased(replayed, new_start),
+    ) {
+        (Some(start), Some(end)) => {
+            state.prepaint_range = start..end;
+            state.prepaint_frame = rendered_frame + 1;
+        }
+        _ => state.prepaint_frame = STALE_FRAME,
+    }
+}
+
+/// Moves the paint range of a cached view inside a range `reuse_paint` replayed from the
+/// rendered frame to where the copy put it.
+pub(crate) fn rebase_replayed_paint(
+    state: &mut dyn Any,
+    rendered_frame: u64,
+    replayed: &Range<PaintIndex>,
+    new_start: &PaintIndex,
+) {
+    let Some(Some(state)) = state.downcast_mut::<Option<ViewElementState>>() else {
+        return;
+    };
+    if state.paint_frame != rendered_frame {
+        return;
+    }
+    match (
+        state.paint_range.start.rebased(replayed, new_start),
+        state.paint_range.end.rebased(replayed, new_start),
+    ) {
+        (Some(start), Some(end)) => {
+            state.paint_range = start..end;
+            state.paint_frame = rendered_frame + 1;
+        }
+        _ => state.paint_frame = STALE_FRAME,
+    }
 }
 
 impl ViewElementState {
@@ -665,20 +742,25 @@ fn prepaint_view(
                         && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                         && element_state.cache_key.rem_size == rem_size
                         && !element_state.reads_ancestor_group
+                        && element_state.prepaint_frame == window.rendered_frame_index
+                        && element_state.paint_frame == window.rendered_frame_index
                 }) && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing;
                 if reusable && let Some(mut element_state) = element_state {
                     let prepaint_start = window.prepaint_index();
-                    window.reuse_prepaint(element_state.prepaint_range.clone());
+                    window.reuse_prepaint(
+                        element_state.prepaint_range.clone(),
+                        Some(&element_state.nested_in_prepaint),
+                    );
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.prepaint_frame = window.rendered_frame_index + 1;
 
                     return (None, element_state);
                 }
 
-                let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
                 let first_hitbox_id = window.next_hitbox_id();
                 let ((element, accessed_entities), group_read) =
@@ -698,7 +780,7 @@ fn prepaint_view(
                     group_read.is_some_and(|hitbox_id| hitbox_id.precedes(first_hitbox_id));
 
                 let prepaint_end = window.prepaint_index();
-                window.refreshing = refreshing;
+                let nested_in_prepaint = window.view_states_since_prepaint(&prepaint_start);
 
                 let cache_key = ViewElementCacheKey {
                     bounds,
@@ -711,10 +793,12 @@ fn prepaint_view(
                     Some(mut element_state) => {
                         element_state.replace_accessed_entities(accessed_entities);
                         element_state.prepaint_range = prepaint_start..prepaint_end;
+                        element_state.prepaint_frame = window.rendered_frame_index + 1;
                         element_state.paint_range = PaintIndex::default()..PaintIndex::default();
                         element_state.cache_key = cache_key;
                         element_state.first_hitbox_id = first_hitbox_id;
                         element_state.reads_ancestor_group = reads_ancestor_group;
+                        element_state.nested_in_prepaint = nested_in_prepaint;
                         element_state
                     }
                     None => {
@@ -724,9 +808,13 @@ fn prepaint_view(
                             entity_readers: window.entity_readers.clone(),
                             prepaint_range: prepaint_start..prepaint_end,
                             paint_range: PaintIndex::default()..PaintIndex::default(),
+                            prepaint_frame: window.rendered_frame_index + 1,
+                            paint_frame: STALE_FRAME,
                             cache_key,
                             first_hitbox_id,
                             reads_ancestor_group,
+                            nested_in_prepaint,
+                            nested_in_paint: SmallVec::new(),
                         };
                         element_state.replace_accessed_entities(accessed_entities);
                         element_state
@@ -777,7 +865,6 @@ fn paint_view(
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
                     if let Some(element) = element {
-                        let refreshing = mem::replace(&mut window.refreshing, true);
                         let (((), accessed_entities), group_read) =
                             GroupHitboxes::track_reads(cx, |cx| {
                                 cx.detect_accessed_entities(|cx| element.paint(window, cx))
@@ -786,10 +873,14 @@ fn paint_view(
                         element_state.reads_ancestor_group |= group_read.is_some_and(|hitbox_id| {
                             hitbox_id.precedes(element_state.first_hitbox_id)
                         });
-                        window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
+                        element_state.nested_in_paint =
+                            window.view_states_since_paint(&paint_start);
                     } else {
-                        window.reuse_paint(element_state.paint_range.clone());
+                        window.reuse_paint(
+                            element_state.paint_range.clone(),
+                            Some(&element_state.nested_in_paint),
+                        );
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
                             window.request_animation_frame();
                         }
@@ -797,6 +888,7 @@ fn paint_view(
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
+                    element_state.paint_frame = window.rendered_frame_index + 1;
 
                     ((), element_state)
                 },
@@ -1197,9 +1289,7 @@ mod tests {
     /// Cached views are drawn again when the text rendering mode changes, which changes
     /// how the glyphs they painted are rasterized.
     #[gpui::test]
-    fn cached_views_are_drawn_again_when_the_text_rendering_mode_changes(
-        cx: &mut TestAppContext,
-    ) {
+    fn cached_views_are_drawn_again_when_the_text_rendering_mode_changes(cx: &mut TestAppContext) {
         let (window, renders) = open_reader_window(cx);
         draw(window, cx);
         let drawn = renders.get();
@@ -1217,9 +1307,7 @@ mod tests {
     /// Cached views are drawn again when the window's appearance changes, since they
     /// may read it while drawing.
     #[gpui::test]
-    fn cached_views_are_drawn_again_when_the_window_appearance_changes(
-        cx: &mut TestAppContext,
-    ) {
+    fn cached_views_are_drawn_again_when_the_window_appearance_changes(cx: &mut TestAppContext) {
         let (window, renders) = open_reader_window(cx);
         draw(window, cx);
         let drawn = renders.get();
@@ -1229,5 +1317,201 @@ mod tests {
         cx.run_until_parked();
         draw(window, cx);
         assert!(renders.get() > drawn);
+    }
+
+    /// Notifying a cached view draws the cached views inside it again only if they
+    /// changed, and refreshing the window still draws every one of them again.
+    #[gpui::test]
+    fn notifying_a_cached_view_reuses_the_clean_cached_views_inside_it(cx: &mut TestAppContext) {
+        let model = cx.new(|_| Model { color: 0xff0000 });
+        let reader_renders = Rc::new(Cell::new(0));
+        let outer_renders = Rc::new(Cell::new(0));
+        let reader = cx.new(|_| Reader {
+            model: model.clone(),
+            renders: reader_renders.clone(),
+        });
+        let outer = cx.new(|_| Outer {
+            inner: reader.clone(),
+            renders: outer_renders.clone(),
+        });
+        let window: AnyWindowHandle = cx
+            .add_window(|_, _| Root {
+                child: Some(outer.clone().into()),
+            })
+            .into();
+        draw(window, cx);
+        let renders = || (outer_renders.get(), reader_renders.get());
+        assert_eq!(renders(), (1, 1));
+
+        outer.update(cx, |_, cx| cx.notify());
+        draw(window, cx);
+        assert_eq!(renders(), (2, 1));
+        assert_eq!(painted_colors(window, cx), [Hsla::from(rgb(0xff0000))]);
+
+        // The inner view's ancestors are drawn again with it.
+        reader.update(cx, |_, cx| cx.notify());
+        draw(window, cx);
+        assert_eq!(renders(), (3, 2));
+
+        model.update(cx, |model, cx| {
+            model.color = 0x00ff00;
+            cx.notify();
+        });
+        draw(window, cx);
+        assert_eq!(renders(), (4, 3));
+        assert_eq!(painted_colors(window, cx), [Hsla::from(rgb(0x00ff00))]);
+
+        cx.update(|cx| cx.refresh_windows());
+        draw(window, cx);
+        assert_eq!(renders(), (5, 4));
+    }
+
+    /// Paints `count` small quads, each with a hitbox and a mouse listener.
+    struct Varying {
+        count: usize,
+    }
+
+    impl Render for Varying {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children((0..self.count).map(|index| {
+                div()
+                    .id(index)
+                    .size(px(5.))
+                    .bg(rgb(0x00ff00))
+                    .on_mouse_down(crate::MouseButton::Left, |_, _, _| {})
+            }))
+        }
+    }
+
+    /// Counts the mouse downs on it.
+    struct Clickable {
+        clicks: Rc<Cell<usize>>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Clickable {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let clicks = self.clicks.clone();
+            div()
+                .id("clickable")
+                .size_full()
+                .bg(rgb(0xff0000))
+                .on_mouse_down(crate::MouseButton::Left, move |_, _, _| {
+                    clicks.set(clicks.get() + 1)
+                })
+        }
+    }
+
+    /// An uncached root that stacks cached views.
+    struct Column {
+        children: Vec<AnyView>,
+    }
+
+    impl Render for Column {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .children(self.children.iter().map(|child| {
+                    child
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(100.)))
+                }))
+        }
+    }
+
+    fn painted_quads(
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) -> Vec<(Hsla, crate::Bounds<crate::ScaledPixels>)> {
+        cx.update_window(window, |_, window, _| {
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .map(|quad| (quad.background.solid, quad.bounds))
+                .collect()
+        })
+        .expect("window should be open")
+    }
+
+    /// A cached view nested in a cached view that was reused in the previous frame is
+    /// reused from where that frame replayed it, not from where it was last drawn: here
+    /// a sibling drawn before them changes how much it draws in between.
+    #[gpui::test]
+    fn nested_cached_view_is_reused_from_where_its_ancestor_was_replayed(cx: &mut TestAppContext) {
+        let varying = cx.new(|_| Varying { count: 1 });
+        let clicks = Rc::new(Cell::new(0));
+        let clickable_renders = Rc::new(Cell::new(0));
+        let clickable = cx.new(|_| Clickable {
+            clicks: clicks.clone(),
+            renders: clickable_renders.clone(),
+        });
+        let wrapper = cx.new(|_| Wrapper {
+            inner: clickable.into(),
+            renders: Rc::new(Cell::new(0)),
+        });
+        let children = vec![varying.clone().into(), wrapper.clone().into()];
+        let window: AnyWindowHandle = cx.add_window(|_, _| Column { children }).into();
+        draw(window, cx);
+
+        for (step, count) in [4, 2, 7, 3].into_iter().enumerate() {
+            let drawn = clickable_renders.get();
+            // The wrapper is reused while the sibling before it draws more or less.
+            varying.update(cx, |varying, cx| {
+                varying.count = count;
+                cx.notify();
+            });
+            draw(window, cx);
+            // The wrapper is drawn again and reuses the view inside it.
+            wrapper.update(cx, |_, cx| cx.notify());
+            draw(window, cx);
+            assert_eq!(clickable_renders.get(), drawn, "step {step}");
+
+            let reference: AnyWindowHandle = cx
+                .add_window(|_, cx| {
+                    let inner = cx
+                        .new(|_| Clickable {
+                            clicks: Rc::new(Cell::new(0)),
+                            renders: Rc::new(Cell::new(0)),
+                        })
+                        .into();
+                    Column {
+                        children: vec![
+                            cx.new(|_| Varying { count }).into(),
+                            cx.new(|_| Wrapper {
+                                inner,
+                                renders: Rc::new(Cell::new(0)),
+                            })
+                            .into(),
+                        ],
+                    }
+                })
+                .into();
+            draw(reference, cx);
+            assert_eq!(
+                painted_quads(window, cx),
+                painted_quads(reference, cx),
+                "step {step}"
+            );
+
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    crate::PlatformInput::MouseDown(crate::MouseDownEvent {
+                        button: crate::MouseButton::Left,
+                        position: crate::point(px(10.), px(110.)),
+                        modifiers: crate::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+            })
+            .expect("window should be open");
+            assert_eq!(clicks.get(), step + 1, "step {step}");
+            // Pressing refreshes the window, which draws every view again.
+            draw(window, cx);
+        }
     }
 }
