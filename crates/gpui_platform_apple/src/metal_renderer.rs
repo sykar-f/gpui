@@ -52,6 +52,12 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+/// The size instance buffers start at, and the smallest they shrink back to. A simple window
+/// writes a few KiB of instances per frame; larger frames grow the buffers by doubling.
+const MIN_INSTANCE_BUFFER_SIZE: usize = 64 * 1024;
+/// The buffers are halved after this many frames in a row that used at most a quarter of
+/// them, so that a spike does not keep its memory for the life of the application.
+const INSTANCE_BUFFER_SHRINK_FRAMES: u32 = 120;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -67,13 +73,16 @@ pub fn new_renderer(
 pub struct InstanceBufferPool {
     buffer_size: usize,
     buffers: Vec<InstanceBuffer>,
+    /// Frames in a row that used at most a quarter of `buffer_size`.
+    small_frames: u32,
 }
 
 impl Default for InstanceBufferPool {
     fn default() -> Self {
         Self {
-            buffer_size: 2 * 1024 * 1024,
+            buffer_size: MIN_INSTANCE_BUFFER_SIZE,
             buffers: Vec::new(),
+            small_frames: 0,
         }
     }
 }
@@ -90,6 +99,29 @@ impl InstanceBufferPool {
     pub(crate) fn reset(&mut self, buffer_size: usize) {
         self.buffer_size = buffer_size;
         self.buffers.clear();
+        self.small_frames = 0;
+    }
+
+    /// Records how many bytes of instances a frame wrote, and halves the buffers once
+    /// `INSTANCE_BUFFER_SHRINK_FRAMES` frames in a row used at most a quarter of them. A frame
+    /// that used more than a quarter fits in half without growing again, so a steady frame
+    /// size never alternates between growing and shrinking.
+    fn record_frame(&mut self, frame_bytes: usize) {
+        if self.buffer_size <= MIN_INSTANCE_BUFFER_SIZE || frame_bytes > self.buffer_size / 4 {
+            self.small_frames = 0;
+            return;
+        }
+        self.small_frames += 1;
+        if self.small_frames >= INSTANCE_BUFFER_SHRINK_FRAMES {
+            let buffer_size = (self.buffer_size / 2).max(MIN_INSTANCE_BUFFER_SIZE);
+            log::info!("decreased instance buffer size to {buffer_size}");
+            self.reset(buffer_size);
+        }
+    }
+
+    #[cfg(test)]
+    fn buffer_size(&self) -> usize {
+        self.buffer_size
     }
 
     fn acquire(
@@ -577,11 +609,13 @@ impl MetalRenderer {
         let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                if let Some((instance_buffer, _surface_textures, atlas_frame)) =
+                if let Some(((instance_buffer, frame_bytes), _surface_textures, atlas_frame)) =
                     frame_resources.take()
                 {
                     drop(atlas_frame);
-                    instance_buffer_pool.lock().release(instance_buffer);
+                    let mut pool = instance_buffer_pool.lock();
+                    pool.record_frame(frame_bytes);
+                    pool.release(instance_buffer);
                 }
             },
         );
@@ -1589,7 +1623,9 @@ impl InstanceBufferWriter {
         Ok(())
     }
 
-    fn finish(self) -> InstanceBuffer {
+    /// Returns the buffer to give back to the pool once the frame completes, and the number of
+    /// bytes the frame wrote.
+    fn finish(self) -> (InstanceBuffer, usize) {
         let Self {
             unified_memory,
             filled,
@@ -1616,10 +1652,15 @@ impl InstanceBufferWriter {
             }
         }
 
+        let frame_bytes = filled
+            .iter()
+            .map(|(_, written)| written)
+            .sum::<usize>()
+            + offset;
         // Metal retains encoded resources until the command buffer completes.
         // Only the final, largest buffer is worth keeping in the pool.
         drop(filled);
-        current
+        (current, frame_bytes)
     }
 }
 
@@ -1843,6 +1884,68 @@ mod tests {
             headless.render_scene_to_image(&scene, size)?,
             other_headless.render_scene_to_image(&scene, size)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn instance_buffers_shrink_only_after_many_small_frames() {
+        let mut pool = InstanceBufferPool::default();
+        assert_eq!(pool.buffer_size(), MIN_INSTANCE_BUFFER_SIZE);
+        pool.reset(1024 * 1024);
+
+        // A steady frame that grew the buffers never shrinks them again.
+        for _ in 0..10 * INSTANCE_BUFFER_SHRINK_FRAMES {
+            pool.record_frame(1024 * 1024 / 4 + 1);
+        }
+        assert_eq!(pool.buffer_size(), 1024 * 1024);
+
+        // A larger frame before the count is reached starts it over.
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES - 1 {
+            pool.record_frame(1024);
+        }
+        pool.record_frame(512 * 1024);
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES - 1 {
+            pool.record_frame(1024);
+        }
+        assert_eq!(pool.buffer_size(), 1024 * 1024);
+        pool.record_frame(1024);
+        assert_eq!(pool.buffer_size(), 512 * 1024);
+
+        for _ in 0..100 * INSTANCE_BUFFER_SHRINK_FRAMES {
+            pool.record_frame(0);
+        }
+        assert_eq!(pool.buffer_size(), MIN_INSTANCE_BUFFER_SIZE);
+    }
+
+    #[test]
+    fn frames_that_grow_instance_buffers_render_like_frames_that_fit() -> Result<()> {
+        let mut scene = Scene::default();
+        let quad_count = 2 * MIN_INSTANCE_BUFFER_SIZE / mem::size_of::<gpui::Quad>();
+        for index in 0..quad_count {
+            let bounds = Bounds {
+                origin: gpui::point(
+                    ScaledPixels((index % 61) as f32),
+                    ScaledPixels((index / 61 % 61) as f32),
+                ),
+                size: size(ScaledPixels(3.0), ScaledPixels(3.0)),
+            };
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::hsla(index as f32 / quad_count as f32, 0.8, 0.5, 1.0).into(),
+                ..Default::default()
+            });
+        }
+        scene.finish();
+
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool.clone())?;
+        let size = size(DevicePixels(64), DevicePixels(64));
+        let grown = renderer.render_scene_to_image(&scene, size)?;
+        let grown_size = pool.lock().buffer_size();
+        assert!(grown_size >= 2 * MIN_INSTANCE_BUFFER_SIZE);
+        assert_eq!(renderer.render_scene_to_image(&scene, size)?, grown);
+        assert_eq!(pool.lock().buffer_size(), grown_size);
         Ok(())
     }
 
