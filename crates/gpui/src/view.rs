@@ -1709,6 +1709,104 @@ mod tests {
         assert_eq!(preview_origin(cx), None);
     }
 
+    /// Answers every load with its one image, as a cache that decodes images its own
+    /// way would.
+    struct FixedImageCache(std::sync::Arc<crate::RenderImage>);
+
+    impl crate::ImageCache for FixedImageCache {
+        fn load(
+            &mut self,
+            _: &crate::Resource,
+            _: &mut Window,
+            _: &mut crate::App,
+        ) -> Option<Result<std::sync::Arc<crate::RenderImage>, crate::ImageCacheError>> {
+            Some(Ok(self.0.clone()))
+        }
+    }
+
+    fn fixed_image_cache(width: u32, cx: &mut TestAppContext) -> Entity<FixedImageCache> {
+        let frame = image::Frame::new(image::ImageBuffer::from_pixel(
+            width,
+            4,
+            image::Rgba([0, 0, 0, 255]),
+        ));
+        cx.new(|_| {
+            FixedImageCache(std::sync::Arc::new(crate::RenderImage::new(
+                smallvec::SmallVec::from_elem(frame, 1),
+            )))
+        })
+    }
+
+    /// An image, at its own size unless `sized`.
+    struct Picture {
+        sized: bool,
+    }
+
+    impl Render for Picture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let picture = crate::img("picture.png");
+            if self.sized {
+                picture.size(px(10.))
+            } else {
+                picture
+            }
+        }
+    }
+
+    /// Caches `child` inside an image cache element.
+    struct Gallery {
+        image_cache: Entity<FixedImageCache>,
+        child: AnyView,
+    }
+
+    impl Render for Gallery {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::image_cache(self.image_cache.clone())
+                .size_full()
+                .child(
+                    self.child
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(50.))),
+                )
+        }
+    }
+
+    /// The ids of the images the window painted last.
+    fn painted_images(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<crate::ImageId> {
+        cx.update_window(window, |_, window, _| {
+            window
+                .rendered_frame
+                .painted_images
+                .iter()
+                .map(|params| params.image_id)
+                .collect()
+        })
+        .expect("window should be open")
+    }
+
+    /// An image in a cached view is laid out with the image cache around the view, which
+    /// gives it its size, as when the view isn't cached.
+    #[gpui::test]
+    fn cached_view_lays_out_images_with_the_enclosing_image_cache(cx: &mut TestAppContext) {
+        let image_cache = fixed_image_cache(8, cx);
+        let child = cx.new(|_| Picture { sized: false }).into();
+        let window: AnyWindowHandle = cx.add_window(|_, _| Gallery { image_cache, child }).into();
+        draw(window, cx);
+        let sprite_widths = cx
+            .update_window(window, |_, window, _| {
+                let scale_factor = window.scale_factor();
+                window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .iter()
+                    .map(|sprite| sprite.bounds.size.width.0 / scale_factor)
+                    .collect::<Vec<_>>()
+            })
+            .expect("window should be open");
+        assert_eq!(sprite_widths, [8.]);
+    }
+
     /// A title bar in a cached view keeps its window control areas in the frames that
     /// reuse the view, replayed by itself or inside a cached view around it.
     #[gpui::test]
