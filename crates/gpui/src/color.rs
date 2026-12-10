@@ -61,7 +61,7 @@ pub(crate) fn swap_rgba_to_bgra_pixels(bytes: &mut [u8]) {
 /// Converts RGBA pixels with premultiplied alpha to BGRA with straight alpha in place, as
 /// [`swap_rgba_pa_to_bgra`] does to one pixel, with the same results. Trailing bytes that
 /// don't make a whole pixel are left as they are.
-pub(crate) fn swap_rgba_pa_to_bgra_pixels(bytes: &mut [u8]) {
+pub fn swap_rgba_pa_to_bgra_pixels(bytes: &mut [u8]) {
     convert_pixels(bytes, |pixel| {
         let alpha = pixel >> 24;
         // Dividing by one leaves a transparent pixel as it is, as the per-pixel version

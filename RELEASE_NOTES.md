@@ -44,6 +44,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: `swap_rgba_pa_to_bgra_pixels` converts a whole buffer of premultiplied RGBA pixels to straight-alpha BGRA with the results of `swap_rgba_pa_to_bgra`, several times faster than calling it per pixel.
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui: `BenchWindowContext::simulate_presentation_request` asks a benchmark window to present its last frame again, as the platform does when the window is exposed, so benchmarks can measure frames that present without drawing.
 - gpui: `Scene::contents_id` identifies the primitives of a scene a window finished drawing, so a renderer asked to draw the same scene again can reuse what it uploaded for it. Scenes built outside a window have none. The id doesn't cover the sprites listed by `Scene::animated_sprites`, which the window moves before each present.
@@ -54,6 +55,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 - gpui: `Keymap` looks bindings up by the first keystroke of their sequence instead of visiting every binding on each key press, so resolving a key no longer costs time proportional to the size of the keymap (about 3000 bindings: a key matching nothing takes 0.4% of the instructions, one with bindings about a tenth). Results and their order are unchanged.
 - gpui: Cloning a `KeyContext` no longer copies its entries: clones share them until one is changed, which makes resolving a key press (it clones the contexts on the path to the focused element, and again for keystroke observers) 17 to 34% cheaper once the lookup itself is fast.
+- gpui_platform_apple: Rasterizing an emoji that is not in the atlas yet converts its pixels to BGRA a word at a time instead of one at a time.
+
 - gpui_platform_apple: Rasterizing a glyph that is not in the atlas yet takes about a third fewer instructions: the sized `CTFont` it draws with is kept for the next glyph of the same font and size instead of being made again.
 
 - gpui_renderer_wgpu: A window that presents its last frame again without drawing, as on an expose or for a second after fast input, no longer writes the frame's instances again or creates their bind groups; scenes with animated SVGs are still written on every present.

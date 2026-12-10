@@ -36,7 +36,7 @@ use gpui::{
     Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams,
     Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
-    TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
+    TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra_pixels,
 };
 use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
@@ -719,9 +719,7 @@ impl AppleTextSystemState {
 
             if params.is_emoji {
                 // Convert from RGBA with premultiplied alpha to BGRA with straight alpha.
-                for pixel in bytes.chunks_exact_mut(4) {
-                    swap_rgba_pa_to_bgra(pixel);
-                }
+                swap_rgba_pa_to_bgra_pixels(&mut bytes);
             }
 
             Ok((bitmap_size, bytes))
@@ -1902,13 +1900,13 @@ mod tests {
         CGPoint, CGTextDrawingMode, DevicePixels, MAX_RUN_LAYOUT_BYTES, MAX_RUN_LAYOUT_LINE_LEN,
         MAX_RUN_LAYOUTS, MAX_SIZED_FONTS, RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, Size,
         kCGImageAlphaOnly, kCGImageAlphaPremultipliedLast, run_font_size, run_layouts_compose,
-        set_run_layout_key, swap_rgba_pa_to_bgra,
+        set_run_layout_key,
     };
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use gpui::{
         FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, LineLayout, Pixels,
-        PlatformTextSystem, font, px,
+        PlatformTextSystem, font, px, swap_rgba_pa_to_bgra,
     };
     use std::sync::Arc;
 
