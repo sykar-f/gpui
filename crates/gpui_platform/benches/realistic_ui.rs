@@ -462,8 +462,14 @@ impl Render for Tooltip {
     }
 }
 
+/// How many tooltips were built, to check that the `tooltip` scenario shows them.
+static TOOLTIPS_BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn tooltip(label: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |_, cx| cx.new(|_| Tooltip(label.into())).into()
+    move |_, cx| {
+        TOOLTIPS_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cx.new(|_| Tooltip(label.into())).into()
+    }
 }
 
 /// Shaped like Zed's `IconButton`: an interactive div with hover, active, click and
@@ -1056,6 +1062,7 @@ struct Pane {
     /// Set in the `-nested` scenarios, where the tab bar and the editor are cached
     /// views inside the cached pane.
     tab_bar: Option<Entity<TabBar>>,
+    tab_options: TabOptions,
 }
 
 impl Render for Pane {
@@ -1076,7 +1083,8 @@ impl Render for Pane {
                     tab_bar.clone(),
                     StyleRefinement::default().flex_none().w_full().h(px(32.)),
                 ),
-                None => render_tab_bar(pane_index, &self.tabs, active_tab).into_any_element(),
+                None => render_tab_bar(pane_index, &self.tabs, active_tab, self.tab_options)
+                    .into_any_element(),
             })
             .child(
                 div()
@@ -1146,6 +1154,34 @@ impl Render for Pane {
     }
 }
 
+/// Tab behaviour that only some scenarios turn on, so that the others keep their
+/// element tree.
+#[derive(Clone, Copy, Default)]
+struct TabOptions {
+    /// Tabs can be dragged, as Zed's can be dragged between panes.
+    draggable: bool,
+    /// Tab tooltips show without a delay, so a benchmark can show them without waiting.
+    instant_tooltips: bool,
+}
+
+/// What a dragged tab looks like under the pointer.
+#[derive(Clone)]
+struct DraggedTab(SharedString);
+
+impl Render for DraggedTab {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .bg(Theme::elevated())
+            .border_1()
+            .border_color(Theme::border_variant())
+            .text_sm()
+            .child(self.0.clone())
+    }
+}
+
 /// A pane's tab bar as its own view, cached inside the pane in the `-nested` scenarios.
 struct TabBar {
     index: usize,
@@ -1155,13 +1191,24 @@ struct TabBar {
 
 impl Render for TabBar {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        render_tab_bar(self.index, &self.tabs, self.active_tab).size_full()
+        render_tab_bar(
+            self.index,
+            &self.tabs,
+            self.active_tab,
+            TabOptions::default(),
+        )
+        .size_full()
     }
 }
 
 /// A pane's tab bar, drawn by the pane itself or, in the `-nested` scenarios, by a
 /// cached `TabBar` view inside it.
-fn render_tab_bar(pane_index: usize, tabs: &[SharedString], active_tab: usize) -> gpui::Div {
+fn render_tab_bar(
+    pane_index: usize,
+    tabs: &[SharedString],
+    active_tab: usize,
+    options: TabOptions,
+) -> gpui::Div {
     div()
         .flex()
         .flex_none()
@@ -1201,6 +1248,14 @@ fn render_tab_bar(pane_index: usize, tabs: &[SharedString], active_tab: usize) -
                         .on_click(|_, _, _| {})
                         .on_mouse_down(gpui::MouseButton::Middle, |_, _, _| {})
                         .tooltip(tooltip("crates/editor/src/element.rs"))
+                        .when(options.instant_tooltips, |this| {
+                            this.tooltip_show_delay(Duration::ZERO)
+                        })
+                        .when(options.draggable, |this| {
+                            this.on_drag(DraggedTab(label.clone()), |tab, _, _, cx| {
+                                cx.new(|_| tab.clone())
+                            })
+                        })
                         .child(icon(if index % 3 == 0 {
                             "icons/file_code.svg"
                         } else {
@@ -1556,6 +1611,7 @@ impl Workspace {
                     active_tab: 2,
                     editor,
                     tab_bar: None,
+                    tab_options: TabOptions::default(),
                 })
             })
             .collect();
@@ -1576,6 +1632,15 @@ impl Workspace {
 
     fn editor(&self, cx: &App) -> Entity<Editor> {
         self.panes[0].read(cx).editor.clone()
+    }
+
+    fn set_tab_options(&mut self, options: TabOptions, cx: &mut Context<Self>) {
+        for pane in &self.panes {
+            pane.update(cx, |pane, cx| {
+                pane.tab_options = options;
+                cx.notify();
+            });
+        }
     }
 
     /// Makes each pane's tab bar and editor cached views inside the cached pane, as
@@ -1610,7 +1675,10 @@ impl Workspace {
 }
 
 fn cached(view: impl Into<AnyView>) -> AnyElement {
-    cached_with(view, StyleRefinement::default().flex().flex_col().size_full())
+    cached_with(
+        view,
+        StyleRefinement::default().flex().flex_col().size_full(),
+    )
 }
 
 fn cached_with(view: impl Into<AnyView>, style: StyleRefinement) -> AnyElement {
@@ -1748,6 +1816,10 @@ enum Scenario {
     AgentStreaming,
     AgentStreamingLong,
     Hover,
+    /// Dragging a tab across the panes.
+    TabDrag,
+    /// Moving onto a tab, which shows its tooltip, and off it, which hides it.
+    Tooltip,
     WindowResize,
     FontZoom,
 }
@@ -1765,6 +1837,8 @@ impl fmt::Display for Scenario {
             Scenario::AgentStreaming => "agent-streaming",
             Scenario::AgentStreamingLong => "agent-streaming-long",
             Scenario::Hover => "hover",
+            Scenario::TabDrag => "tab-drag",
+            Scenario::Tooltip => "tooltip",
             Scenario::WindowResize => "window-resize",
             Scenario::FontZoom => "font-zoom",
         })
@@ -1783,6 +1857,8 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::AgentStreaming,
         Scenario::AgentStreamingLong,
         Scenario::Hover,
+        Scenario::TabDrag,
+        Scenario::Tooltip,
         Scenario::WindowResize,
         Scenario::FontZoom,
     ]
@@ -1812,6 +1888,40 @@ fn hover_position(step: usize) -> gpui::Point<gpui::Pixels> {
     } else {
         point(px(LEFT_DOCK_WIDTH + 60. + row as f32 * 40.), px(50.))
     }
+}
+
+/// Where the pointer is on each step of `tab-drag`: a sweep over the panes.
+fn drag_position(step: usize) -> gpui::Point<gpui::Pixels> {
+    let phase = step % 48;
+    let delta = if phase < 24 { phase } else { 48 - phase } as f32;
+    point(
+        px(LEFT_DOCK_WIDTH + 40. + delta * 40.),
+        px(120. + delta * 30.),
+    )
+}
+
+/// Where the pointer is on each step of `tooltip`: on a tab on odd steps, over the
+/// editor, where nothing has a tooltip, on even ones.
+fn tooltip_position(step: usize) -> gpui::Point<gpui::Pixels> {
+    if step % 2 == 1 {
+        point(
+            px(LEFT_DOCK_WIDTH + 60. + (step / 2 % 8) as f32 * 40.),
+            px(50.),
+        )
+    } else {
+        point(px(LEFT_DOCK_WIDTH + 300.), px(500.))
+    }
+}
+
+fn mouse_move(
+    position: gpui::Point<gpui::Pixels>,
+    pressed_button: Option<gpui::MouseButton>,
+) -> PlatformInput {
+    PlatformInput::MouseMove(MouseMoveEvent {
+        position,
+        pressed_button,
+        modifiers: Modifiers::default(),
+    })
 }
 
 /// With `GPUI_BENCH_SCENE_DIGEST=N`, prints one hash of everything the first `N` frames of
@@ -1895,7 +2005,10 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     let mut window = cx.add_empty_window();
     window.simulate_resize(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)));
     let workspace = window.update(|window, cx| window.replace_root(cx, |_, cx| Workspace::new(cx)));
-    if matches!(scenario, Scenario::CursorBlinkNested | Scenario::TypingNested) {
+    if matches!(
+        scenario,
+        Scenario::CursorBlinkNested | Scenario::TypingNested
+    ) {
         window.update(|_, cx| workspace.update(cx, Workspace::nest_cached_views));
     }
     cx.run_until_idle();
@@ -1918,6 +2031,42 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             })
         });
         cx.run_until_idle();
+    }
+    if let Scenario::TabDrag | Scenario::Tooltip = scenario {
+        let options = TabOptions {
+            draggable: matches!(scenario, Scenario::TabDrag),
+            instant_tooltips: matches!(scenario, Scenario::Tooltip),
+        };
+        window.update(|_, cx| {
+            workspace.update(cx, |workspace, cx| workspace.set_tab_options(options, cx))
+        });
+        cx.run_until_idle();
+    }
+    if matches!(scenario, Scenario::TabDrag) {
+        // Press on the second tab of the first pane and move past the drag threshold.
+        let tab = point(px(LEFT_DOCK_WIDTH + 100.), px(50.));
+        window.update(|window, cx| {
+            window.dispatch_event(mouse_move(tab, None), cx);
+            window.dispatch_event(
+                PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position: tab,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                mouse_move(drag_position(0), Some(gpui::MouseButton::Left)),
+                cx,
+            );
+        });
+        cx.run_until_idle();
+        assert!(
+            window.update(|_, cx| cx.has_active_drag()),
+            "pressing on a tab and moving should drag it"
+        );
     }
     if matches!(scenario, Scenario::AgentStreamingLong) {
         window.update(|_, cx| {
@@ -1965,21 +2114,25 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             window.refresh();
             cx.notify();
         }),
-        Scenario::CursorBlink | Scenario::CursorBlinkNested => cx.bench_renderer(editor.clone(), |editor, window, cx| {
-            step += 1;
-            digest_scene(scenario, step, window);
-            editor.cursor_visible = !editor.cursor_visible;
-            cx.notify();
-        }),
-        Scenario::Typing | Scenario::TypingNested => cx.bench_renderer(editor.clone(), |editor, window, cx| {
-            step += 1;
-            digest_scene(scenario, step, window);
-            if step.is_multiple_of(32) {
-                editor.start_typing_burst(140 + (step / 32) % 8);
-            }
-            editor.type_character(char::from(b'a' + (step % 26) as u8), cx);
-            cx.notify();
-        }),
+        Scenario::CursorBlink | Scenario::CursorBlinkNested => {
+            cx.bench_renderer(editor.clone(), |editor, window, cx| {
+                step += 1;
+                digest_scene(scenario, step, window);
+                editor.cursor_visible = !editor.cursor_visible;
+                cx.notify();
+            })
+        }
+        Scenario::Typing | Scenario::TypingNested => {
+            cx.bench_renderer(editor.clone(), |editor, window, cx| {
+                step += 1;
+                digest_scene(scenario, step, window);
+                if step.is_multiple_of(32) {
+                    editor.start_typing_burst(140 + (step / 32) % 8);
+                }
+                editor.type_character(char::from(b'a' + (step % 26) as u8), cx);
+                cx.notify();
+            })
+        }
         Scenario::EditorScroll => cx.bench_renderer(editor.clone(), |editor, window, cx| {
             step += 1;
             digest_scene(scenario, step, window);
@@ -2014,6 +2167,19 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
                 cx,
             );
         }),
+        Scenario::TabDrag => cx.bench_renderer(workspace.clone(), |_, window, cx| {
+            step += 1;
+            digest_scene(scenario, step, window);
+            window.dispatch_event(
+                mouse_move(drag_position(step), Some(gpui::MouseButton::Left)),
+                cx,
+            );
+        }),
+        Scenario::Tooltip => cx.bench_renderer(workspace.clone(), |_, window, cx| {
+            step += 1;
+            digest_scene(scenario, step, window);
+            window.dispatch_event(mouse_move(tooltip_position(step), None), cx);
+        }),
         Scenario::WindowResize => window.bench_window(|window| {
             step += 1;
             window.update(|window, _| digest_scene(scenario, step, window));
@@ -2039,6 +2205,20 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             Scenario::FontZoom => workspace.read(cx).zooms,
             Scenario::WindowResize => {
                 assert_eq!(window.viewport_size(), resize_viewport(step));
+                step
+            }
+            Scenario::TabDrag => {
+                assert!(cx.has_active_drag(), "the tab drag ended early");
+                step
+            }
+            Scenario::Tooltip => {
+                // Each visit to a tab shows its tooltip, on the next frame.
+                let built = TOOLTIPS_BUILT.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(
+                    built >= step / 2,
+                    "{built} tooltips shown for {} visits to a tab",
+                    step / 2
+                );
                 step
             }
             Scenario::FullRefresh
