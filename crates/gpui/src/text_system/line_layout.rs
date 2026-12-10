@@ -433,6 +433,29 @@ impl LineLayout {
         break_indices: &[usize],
         glyphs: &mut Vec<WrapGlyph>,
     ) -> SmallVec<[WrapBoundary; 1]> {
+        self.resume_wrap(
+            text,
+            wrap_width,
+            max_lines,
+            break_indices,
+            glyphs,
+            None,
+            &mut SmallVec::new(),
+        )
+    }
+
+    /// [`Self::wrap_boundaries`], going on from `resume` with its boundaries when given, and
+    /// noting in `resumes` where it could go on from after the last rows it wraps.
+    fn resume_wrap(
+        &self,
+        text: &str,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        break_indices: &[usize],
+        glyphs: &mut Vec<WrapGlyph>,
+        resume: Option<(&[WrapBoundary], &WrapResume)>,
+        resumes: &mut SmallVec<[WrapResume; 2]>,
+    ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
         let mut current_segment: Option<Range<usize>> = None;
         let mut last_candidate_ix = None;
@@ -442,9 +465,29 @@ impl LineLayout {
             glyph_ix: 0,
         };
         let mut last_boundary_x = px(0.);
+        let mut read_up_to = 0;
+        let mut start = WrapBoundary {
+            run_ix: 0,
+            glyph_ix: 0,
+        };
+        // A boundary was just found, and the glyph it was found at is done with.
+        if let Some((resumed_boundaries, resume)) = resume {
+            boundaries.extend_from_slice(&resumed_boundaries[..resume.boundaries]);
+            current_segment = resume.current_segment.clone();
+            last_boundary = resume.last_boundary;
+            last_boundary_x = resume.last_boundary_x;
+            read_up_to = resume.read_up_to;
+            start = resume.next;
+        }
+        resumes.clear();
         glyphs.clear();
-        for (run_ix, run) in self.runs.iter().enumerate() {
-            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+        for (run_ix, run) in self.runs.iter().enumerate().skip(start.run_ix) {
+            let first_glyph_ix = if run_ix == start.run_ix {
+                start.glyph_ix
+            } else {
+                0
+            };
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate().skip(first_glyph_ix) {
                 // Glyphs of one cluster share a source index: only the first is a candidate.
                 if glyphs.last().is_none_or(|last| last.index != glyph.index) {
                     glyphs.push(WrapGlyph {
@@ -481,10 +524,12 @@ impl LineLayout {
                     .copied()
                     .unwrap_or(0);
                 let end = break_indices.get(segment).copied().unwrap_or(text.len());
+                read_up_to = read_up_to.max(end);
                 current_segment = Some(start..end);
             }
 
-            let next_x = glyphs.get(position + 1).map_or(self.width, |next| next.x);
+            let next = glyphs.get(position + 1);
+            let next_x = next.map_or(self.width, |next| next.x);
             let width = next_x - last_boundary_x;
 
             if width > wrap_width && boundary > last_boundary {
@@ -503,11 +548,122 @@ impl LineLayout {
                     last_boundary_x = x;
                 }
                 boundaries.push(last_boundary);
+
+                if let Some(next) = next {
+                    if resumes.len() == resumes.inline_size() {
+                        resumes.remove(0);
+                    }
+                    resumes.push(WrapResume {
+                        boundaries: boundaries.len(),
+                        next: next.boundary,
+                        last_boundary,
+                        last_boundary_x,
+                        current_segment: current_segment.clone(),
+                        read_up_to: read_up_to.max(next.index),
+                    });
+                }
             }
         }
 
         boundaries
     }
+
+    /// Whether this layout and `previous` have the same glyphs, at the same places, up to the
+    /// first that starts after `bound` in the text, which in both starts after `bound`, and
+    /// the glyphs of both never go back in the text.
+    ///
+    /// Then wrapping this layout from a [`WrapResume`] that wrapping `previous` noted, whose
+    /// `read_up_to` is at most `bound`, finds the boundaries that wrapping it from the start
+    /// does, when this layout's text starts with `previous`'s text up to `bound` and has the
+    /// same line break opportunities up to there. Up to the resume, the walk read the source
+    /// index and x of the glyphs up to `next`, the text at those indices, and the break
+    /// opportunities up to `read_up_to`, which also depend on where glyphs start. The glyphs
+    /// up to `next` start at or before `read_up_to`, since the glyphs go forward.
+    fn same_glyphs_up_to(&self, previous: &LineLayout, bound: usize) -> bool {
+        if !self.glyphs_go_forward() || !previous.glyphs_go_forward() {
+            return false;
+        }
+        let mut new_runs = self.runs.iter();
+        for old_run in &previous.runs {
+            let Some(new_run) = new_runs.next() else {
+                return old_run
+                    .glyphs
+                    .first()
+                    .is_none_or(|glyph| glyph.index > bound);
+            };
+            for (old, new) in old_run.glyphs.iter().zip(new_run.glyphs.iter()) {
+                if old.index > bound {
+                    return new.index > bound;
+                }
+                if old.index != new.index
+                    || old.position.x.0.to_bits() != new.position.x.0.to_bits()
+                {
+                    return false;
+                }
+            }
+            // A run ended in one of the layouts: the other's must end with it.
+            match old_run.glyphs.len().cmp(&new_run.glyphs.len()) {
+                cmp::Ordering::Equal => {}
+                cmp::Ordering::Less => {
+                    return new_run.glyphs[old_run.glyphs.len()].index > bound
+                        && previous.glyph_after_run_starts_after(old_run, bound);
+                }
+                cmp::Ordering::Greater => {
+                    return old_run.glyphs[new_run.glyphs.len()].index > bound
+                        && self.glyph_after_run_starts_after(new_run, bound);
+                }
+            }
+        }
+        new_runs.all(|run| run.glyphs.first().is_none_or(|glyph| glyph.index > bound))
+    }
+
+    /// Whether the glyph after the last of `run`, one of this layout's runs, starts after
+    /// `bound` in the text, or there is none.
+    fn glyph_after_run_starts_after(&self, run: &ShapedRun, bound: usize) -> bool {
+        let run_ix = self
+            .runs
+            .iter()
+            .position(|other| std::ptr::eq(other, run))
+            .unwrap_or(self.runs.len());
+        self.runs[run_ix + 1..]
+            .iter()
+            .find_map(|run| run.glyphs.first())
+            .is_none_or(|glyph| glyph.index > bound)
+    }
+
+    /// Whether the glyphs never go back in the text from one to the next.
+    fn glyphs_go_forward(&self) -> bool {
+        let mut last_index = 0;
+        self.runs.iter().all(|run| {
+            let forward = matches!(
+                run.glyphs.order,
+                GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending
+            ) && run
+                .glyphs
+                .first()
+                .is_none_or(|glyph| glyph.index >= last_index);
+            if let Some(last) = run.glyphs.last() {
+                last_index = last.index;
+            }
+            forward
+        })
+    }
+}
+
+/// The state of [`LineLayout::resume_wrap`] right after it wrapped a row, from which it can go
+/// on wrapping a layout that has [`LineLayout::same_glyphs_up_to`] its `read_up_to` as the
+/// one it was wrapping.
+#[derive(Clone, Debug)]
+struct WrapResume {
+    /// How many boundaries were found, the row's last.
+    boundaries: usize,
+    /// The glyph the walk goes on with.
+    next: WrapBoundary,
+    last_boundary: WrapBoundary,
+    last_boundary_x: Pixels,
+    current_segment: Option<Range<usize>>,
+    /// The text offset up to which the walk read glyphs and line break opportunities.
+    read_up_to: usize,
 }
 
 /// A line of text that has been wrapped to fit a given width
@@ -731,6 +887,21 @@ struct CachedLine {
     /// are a function of the line's text and glyphs alone, which its cache key fixes, so
     /// they serve every width the line is wrapped at for as long as it stays cached.
     wrap_break_indices: Option<Box<[usize]>>,
+    /// What a long line's wraps can go on from, once it has been wrapped.
+    grown: Option<Box<GrownLine>>,
+}
+
+/// What the wraps of a long line can go on from.
+struct GrownLine {
+    /// Whether the line's text was new when the line was first wrapped, so that lines that
+    /// grow from it can go on from its wraps. A line wrapped again, as when the window is
+    /// resized, doesn't keep its wraps.
+    new_text: bool,
+    /// The text of a line wrapped recently that the line's text extends.
+    grown_from: Option<GrownFrom>,
+    /// The layout of that line, and whether the glyphs of both are the same up to
+    /// `grown_from.same_breaks_up_to`. Weak, so that its address can't be another layout's.
+    compared_with: Option<(Weak<LineLayout>, bool)>,
 }
 
 impl CachedLine {
@@ -739,6 +910,7 @@ impl CachedLine {
             layout,
             wrapped: false,
             wrap_break_indices: None,
+            grown: None,
         }
     }
 
@@ -758,14 +930,24 @@ impl CachedLine {
             break_indices_line,
             glyphs,
             text_breaks,
+            recent_wraps,
         } = scratch;
+        #[cfg(test)]
+        let grown = text.len() >= MIN_GROWN_LINE_LEN && !tests::GROWN_LINES_DISABLED.get();
+        #[cfg(not(test))]
+        let grown = text.len() >= MIN_GROWN_LINE_LEN;
         let in_scratch = std::ptr::eq(break_indices_line.as_ptr(), Arc::as_ptr(&self.layout));
         if !in_scratch && self.wrap_break_indices.is_none() {
-            if text.len() >= MIN_GROWN_LINE_LEN {
-                let text_breaks = text_breaks.find(text);
+            if grown {
+                let (text_breaks, new_text) = text_breaks.find(text);
+                self.grown = Some(Box::new(GrownLine {
+                    new_text,
+                    grown_from: text_breaks.grown_from.clone(),
+                    compared_with: None,
+                }));
                 self.layout.wrap_break_indices(
                     text,
-                    text_breaks.iter().map(|&index| index as usize),
+                    text_breaks.breaks.iter().map(|&index| index as usize),
                     glyph_starts,
                     break_indices,
                 );
@@ -789,8 +971,70 @@ impl CachedLine {
                 break_indices.as_slice()
             }
         };
-        self.layout
-            .wrap_boundaries(text, wrap_width, max_lines, break_indices, glyphs)
+        let Some(grown) = self.grown.as_deref_mut().filter(|_| grown) else {
+            return self
+                .layout
+                .wrap_boundaries(text, wrap_width, max_lines, break_indices, glyphs);
+        };
+
+        // A long line that grew from one wrapped recently at the same width goes on from the
+        // last rows of that one, as far as they are the same.
+        let layout = &self.layout;
+        let resume_from = grown.grown_from.as_ref().and_then(|grown_from| {
+            let (wrap_ix, wrap) = recent_wraps.wraps.iter().enumerate().find(|(_, wrap)| {
+                wrap.wrap_width.0.to_bits() == wrap_width.0.to_bits()
+                    && wrap.max_lines == max_lines
+                    && wrap.text == grown_from.text
+            })?;
+            let resume = wrap
+                .resumes
+                .iter()
+                .rev()
+                .find(|resume| resume.read_up_to <= grown_from.same_breaks_up_to)?;
+            // The line's wraps at other widths grew from the same layout: its glyphs are
+            // compared once.
+            let same_glyphs = match &grown.compared_with {
+                Some((compared, same_glyphs)) if compared.ptr_eq(&wrap.layout) => *same_glyphs,
+                _ => {
+                    let previous = wrap.layout.upgrade()?;
+                    let same_glyphs =
+                        layout.same_glyphs_up_to(&previous, grown_from.same_breaks_up_to);
+                    grown.compared_with = Some((wrap.layout.clone(), same_glyphs));
+                    same_glyphs
+                }
+            };
+            same_glyphs.then_some((wrap_ix, resume))
+        });
+        #[cfg(test)]
+        if resume_from.is_some() {
+            tests::WRAP_RESUMES.set(tests::WRAP_RESUMES.get() + 1);
+        }
+        let mut resumes = SmallVec::new();
+        let boundaries = self.layout.resume_wrap(
+            text,
+            wrap_width,
+            max_lines,
+            break_indices,
+            glyphs,
+            resume_from.map(|(wrap_ix, resume)| (&*recent_wraps.wraps[wrap_ix].boundaries, resume)),
+            &mut resumes,
+        );
+        if grown.new_text {
+            let replaces = resume_from.map(|(wrap_ix, _)| wrap_ix);
+            recent_wraps.insert(
+                RecentWrap {
+                    text: text.clone(),
+                    layout: Arc::downgrade(&self.layout),
+                    wrap_width,
+                    max_lines,
+                    boundaries: boundaries.clone(),
+                    resumes,
+                    age: 0,
+                },
+                replaces,
+            );
+        }
+        boundaries
     }
 }
 
@@ -818,6 +1062,58 @@ struct WrapScratch {
     glyphs: Vec<WrapGlyph>,
     /// The line break opportunities in the texts of the long lines wrapped last.
     text_breaks: RecentTextBreaks,
+    /// How the long lines wrapped last were wrapped.
+    recent_wraps: RecentWraps,
+}
+
+/// How many wraps [`RecentWraps`] keeps.
+const MAX_RECENT_WRAPS: usize = 4;
+
+/// How the long lines wrapped last were wrapped, for the lines that grow from them to go on
+/// from their last rows.
+#[derive(Default)]
+struct RecentWraps {
+    wraps: SmallVec<[RecentWrap; MAX_RECENT_WRAPS]>,
+}
+
+struct RecentWrap {
+    text: SharedString,
+    /// Weak, so that it doesn't keep the line cached, which [`keep_held_layouts`] would.
+    layout: Weak<LineLayout>,
+    wrap_width: Pixels,
+    max_lines: Option<usize>,
+    boundaries: SmallVec<[WrapBoundary; 1]>,
+    resumes: SmallVec<[WrapResume; 2]>,
+    /// Frames since the wrap was made.
+    age: u8,
+}
+
+impl RecentWraps {
+    /// Keeps `wrap`, in place of the wrap at `replaces`, which it went on from.
+    fn insert(&mut self, wrap: RecentWrap, replaces: Option<usize>) {
+        let same = self.wraps.iter().position(|recent| {
+            recent.wrap_width.0.to_bits() == wrap.wrap_width.0.to_bits()
+                && recent.max_lines == wrap.max_lines
+                && recent.text == wrap.text
+        });
+        if let Some(index) = same.or(replaces) {
+            self.wraps[index] = wrap;
+        } else if self.wraps.len() < MAX_RECENT_WRAPS {
+            self.wraps.push(wrap);
+        } else if let Some(oldest) =
+            (0..self.wraps.len()).max_by_key(|&index| self.wraps[index].age)
+        {
+            self.wraps[oldest] = wrap;
+        }
+    }
+
+    /// Forgets the wraps made before the last frames.
+    fn finish_frame(&mut self) {
+        self.wraps.retain(|wrap| {
+            wrap.age += 1;
+            wrap.age <= MAX_TEXT_BREAKS_AGE
+        });
+    }
 }
 
 /// Lines at least this long find the line break opportunities in their text from those in a
@@ -843,17 +1139,28 @@ struct RecentTextBreaks {
 struct TextBreaks {
     text: SharedString,
     breaks: Vec<u32>,
+    grown_from: Option<GrownFrom>,
     /// Frames since a line was wrapped with these.
     age: u8,
 }
 
+/// A text that a longer one starts with, and up to where both have the same line break
+/// opportunities.
+#[derive(Clone)]
+struct GrownFrom {
+    text: SharedString,
+    /// An offset in the shorter text up to which, included, the opportunities are the same.
+    same_breaks_up_to: usize,
+}
+
 impl RecentTextBreaks {
-    /// The line break opportunities in `text`, as [`LineWrapper::break_indices`] finds them.
-    fn find(&mut self, text: &SharedString) -> &[u32] {
-        let index = match self.texts.iter().position(|recent| recent.text == *text) {
-            Some(index) => index,
+    /// The line break opportunities in `text`, as [`LineWrapper::break_indices`] finds them,
+    /// and whether they weren't kept already.
+    fn find(&mut self, text: &SharedString) -> (&TextBreaks, bool) {
+        let (index, new_text) = match self.texts.iter().position(|recent| recent.text == *text) {
+            Some(index) => (index, false),
             None => {
-                let breaks = match self.longest_prefix_of(text) {
+                let (breaks, grown_from) = match self.longest_prefix_of(text) {
                     Some(prefix) => {
                         let prefix = &self.texts[prefix];
                         let mut breaks = Vec::with_capacity(prefix.breaks.len() + 16);
@@ -863,33 +1170,41 @@ impl RecentTextBreaks {
                             LineWrapper::break_indices(&text[restart.index..])
                                 .map(|index| (restart.index + index) as u32),
                         );
-                        breaks
+                        let grown_from = (restart.index > 0).then(|| GrownFrom {
+                            text: prefix.text.clone(),
+                            same_breaks_up_to: restart.index,
+                        });
+                        (breaks, grown_from)
                     }
-                    None => LineWrapper::break_indices(text)
-                        .map(|index| index as u32)
-                        .collect(),
+                    None => (
+                        LineWrapper::break_indices(text)
+                            .map(|index| index as u32)
+                            .collect(),
+                        None,
+                    ),
                 };
                 let text_breaks = TextBreaks {
                     text: text.clone(),
                     breaks,
+                    grown_from,
                     age: 0,
                 };
                 if self.texts.len() < MAX_RECENT_TEXT_BREAKS {
                     self.texts.push(text_breaks);
-                    self.texts.len() - 1
+                    (self.texts.len() - 1, true)
                 } else {
                     // The text that went longest without being wrapped makes room.
                     let oldest = (0..self.texts.len())
                         .max_by_key(|&index| self.texts[index].age)
                         .unwrap_or(0);
                     self.texts[oldest] = text_breaks;
-                    oldest
+                    (oldest, true)
                 }
             }
         };
         let text_breaks = &mut self.texts[index];
         text_breaks.age = 0;
-        &text_breaks.breaks
+        (text_breaks, new_text)
     }
 
     /// The longest of the texts that `text` extends.
@@ -1076,7 +1391,9 @@ impl LineLayoutCache {
         );
         keep_held_layouts(&mut previous_frame.lines, &mut current_frame.lines);
         current_frame.used_lines.clear();
-        self.wrap_scratch.borrow_mut().text_breaks.finish_frame();
+        let mut wrap_scratch = self.wrap_scratch.borrow_mut();
+        wrap_scratch.text_breaks.finish_frame();
+        wrap_scratch.recent_wraps.finish_frame();
         current_frame.used_wrapped_lines.clear();
     }
 
@@ -1372,6 +1689,15 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 mod tests {
     use super::*;
     use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Makes long lines find their break opportunities and wraps from the start, to
+        /// compare against.
+        pub(super) static GROWN_LINES_DISABLED: Cell<bool> = const { Cell::new(false) };
+        /// How many wraps went on from the wrap of a line they grew from.
+        pub(super) static WRAP_RESUMES: Cell<usize> = const { Cell::new(0) };
+    }
 
     #[test]
     fn shape_line_shares_its_text_with_the_layout_cache() {
@@ -1902,7 +2228,7 @@ mod tests {
                     restarted += 1;
                 }
                 assert_eq!(
-                    recent.find(&shared),
+                    recent.find(&shared).0.breaks,
                     whole(&text),
                     "{text:?} from {restart}"
                 );
@@ -1921,12 +2247,243 @@ mod tests {
             let mut recent = RecentTextBreaks::default();
             recent.find(&SharedString::from(text[..cut].to_string()));
             assert_eq!(
-                recent.find(&SharedString::from(text.clone())),
+                recent.find(&SharedString::from(text.clone())).0.breaks,
                 whole(&text),
                 "{text:?} cut at {cut}"
             );
         }
         assert!(restarted > 1000, "restarted {restarted} times");
+    }
+
+    /// A layout of `text` as a shaper that doesn't look past a character would make it: what
+    /// glyphs a character has, how far they advance and where runs split depend only on the
+    /// character's offset and `seed`, so the layout of a text starts with the layout of any
+    /// text it starts with. Characters can have no glyph (ligatures), two glyphs (clusters),
+    /// or no advance.
+    fn prefix_stable_layout(text: &str, seed: u64) -> LineLayout {
+        let hash = |index: usize| {
+            let mut hash = (index as u64 ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            hash ^= hash >> 29;
+            hash.wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 7
+        };
+        let mut x = px(0.);
+        let mut runs = Vec::new();
+        let mut glyphs = ShapedGlyphs::default();
+        for (index, _) in text.char_indices() {
+            let hash = hash(index);
+            if !glyphs.is_empty() && hash % 17 == 3 {
+                runs.push(ShapedRun {
+                    font_id: FontId(runs.len()),
+                    glyphs: std::mem::take(&mut glyphs),
+                });
+            }
+            match hash % 13 {
+                0 if index > 0 => {}
+                1 => {
+                    glyphs.push(glyph_at(x.into(), index));
+                    glyphs.push(glyph_at(f32::from(x) + 1.5, index));
+                }
+                _ => glyphs.push(glyph_at(x.into(), index)),
+            }
+            x += px(((hash >> 8) % 13) as f32 * 0.75);
+        }
+        runs.push(ShapedRun {
+            font_id: FontId(runs.len()),
+            glyphs,
+        });
+        LineLayout {
+            font_size: px(16.),
+            width: x,
+            ascent: px(12.),
+            descent: px(4.),
+            runs,
+            len: text.len(),
+        }
+    }
+
+    #[test]
+    fn test_growing_lines_wrap_like_cold_lines() {
+        use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(0x9e0);
+        WRAP_RESUMES.set(0);
+        let mut wraps = 0;
+        for _ in 0..40 {
+            let seed = rng.random();
+            let mut text = String::new();
+            while text.len() < MIN_GROWN_LINE_LEN {
+                text.push_str(["lorem", "ipsum", "dolor", "sit", "amet,"][rng.random_range(0..5)]);
+                text.push(' ');
+            }
+            // Wrapped at a width or two each frame, as text is measured, sometimes clamped.
+            let max_lines = [None, None, Some(1), Some(3), Some(30)][rng.random_range(0..5)];
+            let mut widths = vec![[0., 7.5, 45., 100., 333.3][rng.random_range(0..5)]];
+            if rng.random_bool(0.5) {
+                widths.push(rng.random_range(10. ..400.));
+            }
+            let mut scratch = WrapScratch::default();
+            let mut previous_line = None;
+            for _ in 0..40 {
+                // Words, and sometimes what the line breaking rules treat differently.
+                if rng.random_bool(0.7) {
+                    text.push(' ');
+                }
+                if rng.random_bool(0.8) {
+                    text.push_str(["word", "streamed", "a", "1.5", "x,"][rng.random_range(0..5)]);
+                } else {
+                    let pieces = rng.random_range(1..4);
+                    text.push_str(&random_line_break_text(&mut rng, pieces));
+                }
+                let mut layout = prefix_stable_layout(&text, seed);
+                // A shaper that reshapes what was there before, or goes back in the text.
+                if rng.random_bool(0.1) {
+                    let run = &mut layout.runs[0];
+                    let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+                    let glyph = rng.random_range(0..glyphs.len());
+                    glyphs[glyph].position.x += px(0.25);
+                    run.glyphs = ShapedGlyphs::from_vec(glyphs);
+                } else if rng.random_bool(0.1) {
+                    let run = &mut layout.runs[0];
+                    let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+                    let start = rng.random_range(0..glyphs.len());
+                    let end = rng.random_range(start..=glyphs.len());
+                    let mut indices = glyphs[start..end]
+                        .iter()
+                        .map(|glyph| glyph.index)
+                        .collect::<Vec<_>>();
+                    indices.reverse();
+                    for (glyph, index) in glyphs[start..end].iter_mut().zip(indices) {
+                        glyph.index = index;
+                    }
+                    run.glyphs = ShapedGlyphs::from_vec(glyphs);
+                }
+                let shared = SharedString::from(text.clone());
+                let mut line = CachedLine::new(Arc::new(layout));
+                let mut order = widths.clone();
+                if rng.random_bool(0.5) {
+                    order.reverse();
+                }
+                for width in order {
+                    let wrap_width = px(width);
+                    assert_eq!(
+                        line.wrap(&shared, wrap_width, max_lines, &mut scratch),
+                        reference_wrap_boundaries(&line.layout, &text, wrap_width, max_lines),
+                        "{text:?} at {wrap_width:?}, max_lines {max_lines:?}",
+                    );
+                    wraps += 1;
+                }
+                // The cache keeps the last frame's line while the next is laid out.
+                previous_line = Some(line);
+                scratch.text_breaks.finish_frame();
+                scratch.recent_wraps.finish_frame();
+            }
+            drop(previous_line);
+        }
+        let resumes = WRAP_RESUMES.get();
+        // Narrow widths wrap inside the last word, which can still change, so they start over.
+        assert!(resumes > wraps / 4, "{resumes} of {wraps} wraps resumed");
+        assert!(resumes < wraps, "every wrap resumed");
+    }
+
+    /// A paragraph streamed into a text element a word per frame wraps and paints the same
+    /// whether each frame's wrap goes on from the last one's or starts over.
+    #[test]
+    fn test_streamed_paragraph_wraps_and_paints_as_wrapped_from_the_start() {
+        use crate::{
+            Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, Window,
+            div,
+        };
+
+        struct Paragraph(SharedString);
+
+        impl Render for Paragraph {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(173.)).child(self.0.clone())
+            }
+        }
+
+        const WORDS: &[&str] = &[
+            "streamed",
+            "words",
+            "wrap",
+            "a",
+            "paragraph,",
+            "and",
+            "the",
+            "rows",
+            "before",
+            "the",
+            "last",
+            "stay",
+            "where",
+            "they",
+            "were",
+            "(mostly).",
+            "1.5",
+        ];
+        let frames = |cx: &mut TestAppContext| {
+            let mut text = String::from("Lorem ipsum dolor sit amet ").repeat(10);
+            let view = cx.add_window(|_, _| Paragraph(SharedString::from(text.clone())));
+            let mut frames = Vec::new();
+            for frame in 0..80 {
+                text.push(' ');
+                text.push_str(WORDS[frame % WORDS.len()]);
+                let shared = SharedString::from(text.clone());
+                view.update(cx, |paragraph, _, cx| {
+                    paragraph.0 = shared.clone();
+                    cx.notify();
+                })
+                .unwrap();
+                cx.run_until_parked();
+                view.update(cx, |_, window, _| {
+                    let scene = &window.rendered_frame.scene;
+                    let state = window.text_system().line_layout_cache.state.borrow();
+                    let wraps = state
+                        .previous_frame
+                        .wrapped_lines
+                        .iter()
+                        .filter(|(key, _)| key.text == shared)
+                        .map(|(key, layout)| (key.wrap_width, layout.wrap_boundaries.to_vec()))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    assert!(!wraps.is_empty());
+                    frames.push((
+                        format!("{wraps:?}"),
+                        format!("{:?}", scene.monochrome_sprites),
+                    ));
+                })
+                .unwrap();
+            }
+            frames
+        };
+
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
+        );
+        GROWN_LINES_DISABLED.set(true);
+        let from_the_start = frames(&mut cx);
+        GROWN_LINES_DISABLED.set(false);
+        cx.quit();
+
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
+        );
+        WRAP_RESUMES.set(0);
+        let resumed = frames(&mut cx);
+        assert!(
+            WRAP_RESUMES.get() > 40,
+            "{} wraps resumed",
+            WRAP_RESUMES.get()
+        );
+        cx.quit();
+
+        assert!(from_the_start[0].1.len() > 100, "nothing painted");
+        for (frame, (resumed, from_the_start)) in resumed.iter().zip(&from_the_start).enumerate() {
+            assert_eq!(resumed, from_the_start, "frame {frame}");
+        }
     }
 
     #[test]
