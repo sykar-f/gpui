@@ -4799,29 +4799,64 @@ fn handle_tooltip_check_visible_and_update(
 }
 
 #[derive(Default)]
-pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[HitboxId; 1]>>);
+pub(crate) struct GroupHitboxes {
+    stacks: FxHashMap<SharedString, SmallVec<[HitboxId; 1]>>,
+    /// The earliest hitbox `get` returned since the last `take_earliest_read`.
+    earliest_read: Option<HitboxId>,
+}
 
 impl Global for GroupHitboxes {}
 
 impl GroupHitboxes {
     pub fn get(name: &SharedString, cx: &mut App) -> Option<HitboxId> {
-        cx.default_global::<Self>()
-            .0
+        let this = cx.default_global::<Self>();
+        let hitbox_id = this
+            .stacks
             .get(name)
             .and_then(|bounds_stack| bounds_stack.last())
-            .cloned()
+            .cloned();
+        if let Some(hitbox_id) = hitbox_id
+            && this
+                .earliest_read
+                .is_none_or(|earliest| hitbox_id.precedes(earliest))
+        {
+            this.earliest_read = Some(hitbox_id);
+        }
+        hitbox_id
     }
 
     pub fn push(name: SharedString, hitbox_id: HitboxId, cx: &mut App) {
         cx.default_global::<Self>()
-            .0
+            .stacks
             .entry(name)
             .or_default()
             .push(hitbox_id);
     }
 
     pub fn pop(name: &SharedString, cx: &mut App) {
-        cx.default_global::<Self>().0.get_mut(name).unwrap().pop();
+        cx.default_global::<Self>()
+            .stacks
+            .get_mut(name)
+            .unwrap()
+            .pop();
+    }
+
+    /// Runs `f`, returning the earliest group hitbox it read, and keeps that read
+    /// counted for any enclosing call. A cached view uses this to tell whether it read
+    /// a group of an ancestor, whose hitbox is new each time the ancestor is drawn.
+    pub(crate) fn track_reads<R>(
+        cx: &mut App,
+        f: impl FnOnce(&mut App) -> R,
+    ) -> (R, Option<HitboxId>) {
+        let enclosing = cx.default_global::<Self>().earliest_read.take();
+        let result = f(cx);
+        let this = cx.default_global::<Self>();
+        let earliest_read = this.earliest_read;
+        this.earliest_read = match (enclosing, earliest_read) {
+            (Some(a), Some(b)) => Some(if a.precedes(b) { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        (result, earliest_read)
     }
 }
 

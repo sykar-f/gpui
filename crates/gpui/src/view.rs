@@ -4,7 +4,7 @@ use crate::{
     LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
     StyleRefinement, TextStyle, WeakEntity,
 };
-use crate::{Empty, Window};
+use crate::{Empty, GroupHitboxes, HitboxId, Window};
 use anyhow::Result;
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use refineable::Refineable;
@@ -325,6 +325,12 @@ struct ViewElementState {
     accessed_entities: FxHashSet<EntityId>,
     view_id: EntityId,
     entity_readers: Rc<RefCell<EntityReaders>>,
+    /// The first hitbox inserted by the view's last draw.
+    first_hitbox_id: HitboxId,
+    /// Whether the view's last draw styled itself by the hitbox of a group outside it.
+    /// That group belongs to an ancestor, which is always drawn again when the view is
+    /// visited, so the hitbox id the view's listeners and styles captured would be stale.
+    reads_ancestor_group: bool,
 }
 
 impl ViewElementState {
@@ -658,6 +664,7 @@ fn prepaint_view(
                         && element_state.cache_key.text_style == text_style
                         && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                         && element_state.cache_key.rem_size == rem_size
+                        && !element_state.reads_ancestor_group
                 }) && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing;
                 if reusable && let Some(mut element_state) = element_state {
@@ -673,12 +680,22 @@ fn prepaint_view(
 
                 let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
-                let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
-                    let mut element = render(window, cx);
-                    element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
-                    element.prepaint_at(bounds.origin, window, cx);
-                    element
-                });
+                let first_hitbox_id = window.next_hitbox_id();
+                let ((element, accessed_entities), group_read) =
+                    GroupHitboxes::track_reads(cx, |cx| {
+                        cx.detect_accessed_entities(|cx| {
+                            let mut element = render(window, cx);
+                            element.layout_as_root(
+                                Size::<AvailableSpace>::from(bounds.size),
+                                window,
+                                cx,
+                            );
+                            element.prepaint_at(bounds.origin, window, cx);
+                            element
+                        })
+                    });
+                let reads_ancestor_group =
+                    group_read.is_some_and(|hitbox_id| hitbox_id.precedes(first_hitbox_id));
 
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
@@ -696,6 +713,8 @@ fn prepaint_view(
                         element_state.prepaint_range = prepaint_start..prepaint_end;
                         element_state.paint_range = PaintIndex::default()..PaintIndex::default();
                         element_state.cache_key = cache_key;
+                        element_state.first_hitbox_id = first_hitbox_id;
+                        element_state.reads_ancestor_group = reads_ancestor_group;
                         element_state
                     }
                     None => {
@@ -706,6 +725,8 @@ fn prepaint_view(
                             prepaint_range: prepaint_start..prepaint_end,
                             paint_range: PaintIndex::default()..PaintIndex::default(),
                             cache_key,
+                            first_hitbox_id,
+                            reads_ancestor_group,
                         };
                         element_state.replace_accessed_entities(accessed_entities);
                         element_state
@@ -757,9 +778,14 @@ fn paint_view(
                     // redrawn on the next frame.
                     if let Some(element) = element {
                         let refreshing = mem::replace(&mut window.refreshing, true);
-                        let ((), accessed_entities) =
-                            cx.detect_accessed_entities(|cx| element.paint(window, cx));
+                        let (((), accessed_entities), group_read) =
+                            GroupHitboxes::track_reads(cx, |cx| {
+                                cx.detect_accessed_entities(|cx| element.paint(window, cx))
+                            });
                         element_state.extend_accessed_entities(accessed_entities);
+                        element_state.reads_ancestor_group |= group_read.is_some_and(|hitbox_id| {
+                            hitbox_id.precedes(element_state.first_hitbox_id)
+                        });
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
                     } else {
@@ -796,9 +822,9 @@ fn paint_component(
 #[cfg(test)]
 mod tests {
     use crate::{
-        AnyView, AnyWindowHandle, AppContext as _, Context, Entity, Hsla, IntoElement,
-        ParentElement as _, Render, StyleRefinement, Styled as _, TestAppContext, Window, div, px,
-        rgb,
+        AnyView, AnyWindowHandle, AppContext as _, Context, Entity, Hsla, InteractiveElement as _,
+        IntoElement, ParentElement as _, Render, StyleRefinement, Styled as _, TestAppContext,
+        Window, div, px, rgb,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -1079,6 +1105,80 @@ mod tests {
                 .expect("window should be open");
             draw(window.into(), cx);
             assert_eq!(painted_widths(window.into(), cx), [40.], "nested: {nested}");
+        }
+    }
+
+    /// A cached view styled by an ancestor's group hover follows the group's hover state
+    /// after the ancestor is drawn again and gives the group a new hitbox.
+    #[gpui::test]
+    fn cached_view_follows_the_hover_of_an_ancestor_group(cx: &mut TestAppContext) {
+        struct GroupHovered;
+
+        impl Render for GroupHovered {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .bg(rgb(0xff0000))
+                    .group_hover("group", |style| style.bg(rgb(0x0000ff)))
+            }
+        }
+
+        /// Draws `child` cached inside a hover group; cached itself or as the root.
+        struct Grouping {
+            child: AnyView,
+        }
+
+        impl Render for Grouping {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(100.)).group("group").child(
+                    self.child
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(50.))),
+                )
+            }
+        }
+
+        fn move_mouse(window: AnyWindowHandle, x: f32, cx: &mut TestAppContext) {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
+                        position: crate::point(px(x), px(x)),
+                        pressed_button: None,
+                        modifiers: crate::Modifiers::default(),
+                    }),
+                    cx,
+                );
+            })
+            .expect("window should be open");
+        }
+
+        for nested in [false, true] {
+            let child: AnyView = cx.new(|_| GroupHovered).into();
+            let (window, grouping): (AnyWindowHandle, Entity<Grouping>) = if nested {
+                let grouping = cx.new(|_| Grouping { child });
+                let root_child = grouping.clone().into();
+                let window = cx.add_window(|_, _| Root {
+                    child: Some(root_child),
+                });
+                (window.into(), grouping)
+            } else {
+                let window = cx.add_window(|_, _| Grouping { child });
+                let grouping = window.root(cx).expect("window should have a root");
+                (window.into(), grouping)
+            };
+            move_mouse(window, 150., cx);
+            draw(window, cx);
+            assert_eq!(painted_colors(window, cx), [Hsla::from(rgb(0xff0000))]);
+
+            grouping.update(cx, |_, cx| cx.notify());
+            draw(window, cx);
+            move_mouse(window, 10., cx);
+            draw(window, cx);
+            assert_eq!(
+                painted_colors(window, cx),
+                [Hsla::from(rgb(0x0000ff))],
+                "nested: {nested}"
+            );
         }
     }
 }

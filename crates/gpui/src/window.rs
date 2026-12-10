@@ -815,6 +815,12 @@ impl HitboxId {
 }
 
 impl HitboxId {
+    /// Whether this hitbox was inserted before `other`. Ids are handed out in order, so a
+    /// hitbox inserted before an element was drawn belongs to something drawn earlier.
+    pub(crate) fn precedes(self, other: HitboxId) -> bool {
+        self.0 < other.0
+    }
+
     /// Checks if the hitbox with this ID is currently hovered. Returns `false` during keyboard
     /// input modality so that keyboard navigation suppresses hover highlights. Except when handling
     /// `ScrollEvent`, this is typically what you want when determining whether to handle mouse
@@ -6897,6 +6903,11 @@ impl Window {
         let snapped_offset = self.pixel_snap_point(self.element_offset());
         bounds.origin += snapped_offset;
         bounds
+    }
+
+    /// The id the next inserted hitbox will get.
+    pub(crate) fn next_hitbox_id(&self) -> HitboxId {
+        self.next_hitbox_id
     }
 
     /// This method should be called during `prepaint`. You can use
