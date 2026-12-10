@@ -1007,6 +1007,14 @@ impl TooltipId {
     }
 }
 
+/// The drag that last moved in a window, and the bounds of the hitboxes it was over.
+struct DragHover {
+    /// The drag's value. A weak reference keeps the allocation, so a later drag's value
+    /// can't be at the same address while this is kept.
+    drag: Weak<dyn Any>,
+    hitbox_bounds: SmallVec<[Bounds<Pixels>; 8]>,
+}
+
 pub(crate) struct TooltipBounds {
     id: TooltipId,
     bounds: Bounds<Pixels>,
@@ -1933,8 +1941,9 @@ pub struct Window {
     /// and `next_frame` the one after. Cached views record which frame their recorded
     /// ranges index.
     pub(crate) rendered_frame_index: u64,
-    /// The bounds of the hitboxes under the pointer when an active drag last moved.
-    drag_hover: SmallVec<[Bounds<Pixels>; 8]>,
+    /// What was under the pointer when the active drag last moved in this window, or
+    /// `None` when no drag moved here since the last one ended or left the window.
+    drag_hover: Option<DragHover>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -3184,7 +3193,7 @@ impl Window {
             dirty_views: FxHashSet::default(),
             entity_readers: Rc::default(),
             rendered_frame_index: 0,
-            drag_hover: SmallVec::new(),
+            drag_hover: None,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -7566,6 +7575,9 @@ impl Window {
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, paths } => {
                     self.mouse_position = position;
+                    // Whether the drag is new or one that left this window for the platform
+                    // and comes back, it begins here: every view is drawn again for it.
+                    self.drag_hover = None;
                     let source_window = self.handle.window_id();
                     if !cx.restore_platform_drag(source_window) && cx.active_drag.is_none() {
                         cx.active_drag = Some(AnyDrag {
@@ -7604,11 +7616,13 @@ impl Window {
                     if !cx.hand_restored_drag_to_platform(self.handle.window_id()) {
                         cx.active_drag.take();
                     }
+                    self.drag_hover = None;
                     self.refresh();
                     PlatformInput::FileDrop(FileDropEvent::Exited)
                 }
                 FileDropEvent::Ended => {
                     cx.end_platform_drag(self.handle.window_id());
+                    self.drag_hover = None;
                     self.refresh();
                     PlatformInput::FileDrop(FileDropEvent::Ended)
                 }
@@ -7698,6 +7712,7 @@ impl Window {
         if self.platform_window.start_external_drag(&payload)
             && cx.hand_active_drag_to_platform(self.handle.window_id())
         {
+            self.drag_hover = None;
             self.refresh();
         }
     }
@@ -7895,25 +7910,39 @@ impl Window {
         self.rendered_frame.mouse_listeners = mouse_listeners;
         self.rendered_frame.mouse_listener_types = mouse_listener_types;
 
-        if cx.has_active_drag() {
+        if let Some(drag) = cx.active_drag.as_ref() {
             if event.is::<MouseMoveEvent>() {
                 // Redraw the window so that the active drag follows the mouse cursor. It
                 // is drawn at the window root, so cached views can be reused, unless the
-                // drag just started, which turns hover styles off, or the pointer moved
-                // onto other hitboxes, which changes drag-over styles.
-                let drag_hover = self.hovered_hitbox_bounds();
-                if !had_active_drag || drag_hover != self.drag_hover {
-                    self.drag_hover = drag_hover;
-                    self.refresh();
-                } else {
+                // drag just began here, which turns hover styles off and drag-over styles
+                // on, or the pointer moved onto other hitboxes, which changes drag-over
+                // styles. A drag begins here when a listener starts it, when it enters
+                // the window from the platform, or when it moves in from another window.
+                let hitbox_bounds = self.hovered_hitbox_bounds();
+                let moved_over_the_same_hitboxes = had_active_drag
+                    && self.drag_hover.as_ref().is_some_and(|drag_hover| {
+                        std::ptr::addr_eq(drag_hover.drag.as_ptr(), Arc::as_ptr(&drag.value))
+                            && drag_hover.hitbox_bounds == hitbox_bounds
+                    });
+                if moved_over_the_same_hitboxes {
                     self.request_redraw();
+                } else {
+                    self.drag_hover = Some(DragHover {
+                        drag: Arc::downgrade(&drag.value),
+                        hitbox_bounds,
+                    });
+                    self.refresh();
                 }
             } else if event.is::<MouseUpEvent>() {
                 // If this was a mouse up event, cancel the active drag and redraw
                 // the window.
                 cx.active_drag = None;
+                self.drag_hover = None;
                 self.refresh();
             }
+        } else {
+            // The drag ended, or none moved here: the next one begins anew.
+            self.drag_hover = None;
         }
 
         // Auto-release pointer capture on mouse up

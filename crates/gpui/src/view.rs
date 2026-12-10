@@ -1709,6 +1709,160 @@ mod tests {
         assert_eq!(preview_origin(cx), None);
     }
 
+    /// Files dragged into the window start a drag there, so cached drop targets draw their
+    /// drag-over style, even when the pointer enters where the previous drag left it.
+    #[gpui::test]
+    fn file_drag_entering_the_window_draws_drag_over_styles(cx: &mut TestAppContext) {
+        struct DropTarget;
+
+        impl Render for DropTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("drop-target")
+                    .size_full()
+                    .bg(rgb(0x404040))
+                    .drag_over::<crate::ExternalPaths>(|style, _, _, _| style.bg(rgb(0xffff00)))
+            }
+        }
+
+        let drop_target: AnyView = cx.new(|_| DropTarget).into();
+        let (window, _) = open_window_with_reader(vec![drop_target], cx);
+        draw(window, cx);
+        let drag_over_shown = |cx: &mut TestAppContext| {
+            painted_colors(window, cx).contains(&Hsla::from(rgb(0xffff00)))
+        };
+        let position = crate::point(px(10.), px(10.));
+
+        for (round, drop) in [false, true, false, true].into_iter().enumerate() {
+            dispatch(
+                window,
+                crate::PlatformInput::FileDrop(crate::FileDropEvent::Entered {
+                    position,
+                    paths: crate::ExternalPaths(["/tmp/file.txt".into()].into_iter().collect()),
+                }),
+                cx,
+            );
+            draw(window, cx);
+            assert!(drag_over_shown(cx), "round {round}");
+
+            dispatch(
+                window,
+                crate::PlatformInput::FileDrop(crate::FileDropEvent::Pending { position }),
+                cx,
+            );
+            draw(window, cx);
+            assert!(drag_over_shown(cx), "round {round}");
+
+            let end = if drop {
+                crate::FileDropEvent::Submit { position }
+            } else {
+                crate::FileDropEvent::Exited
+            };
+            dispatch(window, crate::PlatformInput::FileDrop(end), cx);
+            assert!(!cx.update(|cx| cx.has_active_drag()), "round {round}");
+            draw(window, cx);
+            assert!(!drag_over_shown(cx), "round {round}");
+        }
+    }
+
+    /// A drag started in one window and moved into another draws the drag-over styles of
+    /// the cached drop targets there, also when the previous drag ended in the first
+    /// window with the pointer over the same hitboxes of the second.
+    #[gpui::test]
+    fn drag_moving_in_from_another_window_draws_drag_over_styles(cx: &mut TestAppContext) {
+        struct Dragged;
+
+        struct DragPreview;
+
+        impl Render for DragPreview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(10.)).bg(rgb(0x00ffff))
+            }
+        }
+
+        struct Draggable;
+
+        impl Render for Draggable {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("draggable")
+                    .size_full()
+                    .bg(rgb(0x808080))
+                    .on_drag(Dragged, |_, _, _, cx| cx.new(|_| DragPreview))
+            }
+        }
+
+        struct DropTarget;
+
+        impl Render for DropTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("drop-target")
+                    .size_full()
+                    .bg(rgb(0x404040))
+                    .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(0xffff00)))
+            }
+        }
+
+        let source: AnyWindowHandle = cx
+            .add_window(|_, cx| Column {
+                children: vec![cx.new(|_| Draggable).into()],
+            })
+            .into();
+        let target: AnyWindowHandle = cx
+            .add_window(|_, cx| Column {
+                children: vec![cx.new(|_| DropTarget).into()],
+            })
+            .into();
+        draw(source, cx);
+        draw(target, cx);
+        let drag_over_shown = |cx: &mut TestAppContext| {
+            painted_colors(target, cx).contains(&Hsla::from(rgb(0xffff00)))
+        };
+        let left_button = Some(crate::MouseButton::Left);
+
+        for round in 0..2 {
+            dispatch(source, mouse_move(10., 10., None), cx);
+            dispatch(
+                source,
+                crate::PlatformInput::MouseDown(crate::MouseDownEvent {
+                    button: crate::MouseButton::Left,
+                    position: crate::point(px(10.), px(10.)),
+                    modifiers: crate::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            dispatch(source, mouse_move(30., 30., left_button), cx);
+            assert!(cx.update(|cx| cx.has_active_drag()), "round {round}");
+            draw(source, cx);
+
+            dispatch(target, mouse_move(20., 20., left_button), cx);
+            draw(target, cx);
+            assert!(drag_over_shown(cx), "round {round}");
+
+            // The drag goes back to its window and is dropped there.
+            dispatch(source, mouse_move(30., 30., left_button), cx);
+            dispatch(
+                source,
+                crate::PlatformInput::MouseUp(crate::MouseUpEvent {
+                    button: crate::MouseButton::Left,
+                    position: crate::point(px(30.), px(30.)),
+                    modifiers: crate::Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            assert!(!cx.update(|cx| cx.has_active_drag()), "round {round}");
+            draw(source, cx);
+            cx.update_window(target, |_, window, _| window.refresh())
+                .expect("window should be open");
+            draw(target, cx);
+            assert!(!drag_over_shown(cx), "round {round}");
+        }
+    }
+
     /// Showing or hiding a tooltip draws the view that owns it again, and no other.
     #[gpui::test]
     fn tooltips_show_and_hide_without_drawing_other_cached_views(cx: &mut TestAppContext) {
