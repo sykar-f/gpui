@@ -181,9 +181,11 @@ impl RenderImage {
 
     /// Convert this image into a byte slice.
     ///
-    /// Returns `None` for an image that `img()` loaded, except an animation: GPUI keeps an SVG
-    /// as a vector and rasterizes it at the size it is painted, and drops the pixels of a still
-    /// image once they are uploaded, so it has no pixels to borrow.
+    /// Returns `None` for an image that GPUI decoded, except an animation: one that `img()`
+    /// loaded, or that [`crate::Image::use_render_image`] or
+    /// [`crate::Image::get_render_image`] returned. GPUI keeps an SVG as a vector and
+    /// rasterizes it at the size it is painted, and drops the pixels of a still image once
+    /// they are uploaded, so it has no pixels to borrow.
     #[deprecated(
         note = "returns None for images that GPUI keeps without pixels; use `RenderImage::pixels`"
     )]
@@ -441,13 +443,12 @@ impl RenderImage {
         }
     }
 
-    /// Whether a frame index in an atlas key belongs to this image's frame `frame_index`.
+    /// Whether a frame index in an atlas key names a tile of frame `frame_index`: the frame
+    /// itself, or a raster of a vector image, which has one frame.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn is_raster_of_frame(&self, raster_frame_index: usize, frame_index: usize) -> bool {
-        match &self.data {
-            ImageData::Frames(_) | ImageData::Decoded(_) => raster_frame_index == frame_index,
-            ImageData::Vector(_) => frame_index == 0 && raster_frame_index & VECTOR_RASTER_KEY != 0,
-        }
+    pub(crate) fn is_raster_of_frame(raster_frame_index: usize, frame_index: usize) -> bool {
+        raster_frame_index == frame_index
+            || (frame_index == 0 && raster_frame_index & VECTOR_RASTER_KEY != 0)
     }
 }
 

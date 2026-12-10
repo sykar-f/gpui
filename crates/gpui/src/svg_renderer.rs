@@ -342,7 +342,8 @@ impl ParsedSvg {
         Size::new(DevicePixels(width as i32), DevicePixels(height as i32))
     }
 
-    /// Rasterizes the SVG into premultiplied BGRA pixels, the format of image atlas tiles.
+    /// Rasterizes the SVG into BGRA pixels with straight (not premultiplied) alpha, the format
+    /// of image atlas tiles.
     pub(crate) fn rasterize_bgra(
         &self,
         size: SvgSize,

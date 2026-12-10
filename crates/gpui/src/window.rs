@@ -7132,14 +7132,20 @@ impl Window {
         self.sprite_atlas.contains(key)
     }
 
+    /// Returns whether frame `frame_index` of an image is present in the sprite atlas, at any
+    /// of the sizes a vector image was rasterized at.
     #[cfg(any(test, feature = "test-support"))]
-    #[expect(missing_docs)]
     pub fn has_image_frame_atlas_entry(&self, image_id: ImageId, frame_index: usize) -> bool {
-        self.sprite_atlas
-            .contains(&AtlasKey::from(RenderImageParams {
-                image_id,
-                frame_index,
-            }))
+        let params = RenderImageParams {
+            image_id,
+            frame_index,
+        };
+        self.sprite_atlas.contains(&AtlasKey::from(params))
+            || self.image_atlas_cache.resident_tiles.keys().any(|params| {
+                params.image_id == image_id
+                    && RenderImage::is_raster_of_frame(params.frame_index, frame_index)
+                    && self.sprite_atlas.contains(&(*params).into())
+            })
     }
 
     /// Returns whether every frame of an image is present in the sprite atlas.
@@ -7149,7 +7155,7 @@ impl Window {
             && (0..data.frame_count()).all(|frame_index| {
                 self.image_atlas_cache.resident_tiles.keys().any(|params| {
                     params.image_id == data.id
-                        && data.is_raster_of_frame(params.frame_index, frame_index)
+                        && RenderImage::is_raster_of_frame(params.frame_index, frame_index)
                         && self.sprite_atlas.contains(&(*params).into())
                 })
             })
@@ -13833,6 +13839,20 @@ mod tests {
             80. * scale_factor,
             tiles[0]
         );
+    }
+
+    #[gpui::test]
+    fn test_svg_image_reports_its_atlas_entry(cx: &mut TestAppContext) {
+        let source = crate::ImageSource::from(svg_test_image(24));
+        let (_, cx) = cx.add_window_view(|_, _| ImgTestView {
+            source: source.clone(),
+            sizes: vec![px(12.)],
+        });
+        assert_eq!(draw_image_tile_sizes(cx).len(), 1);
+        let image = loaded_image(cx, &source);
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 1)));
     }
 
     #[gpui::test]

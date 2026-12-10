@@ -39,8 +39,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Breaking changes
 
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
-- gpui: `RenderImage::as_bytes` is deprecated and returns `None` for an SVG that `img()` loaded, which GPUI now keeps without pixels. Use `RenderImage::pixels`, which borrows the pixels of other images and rasterizes such an SVG.
-- gpui: `RenderImage::as_bytes` also returns `None` for a still image that `img()` decoded, whose pixels GPUI now drops once they are uploaded; `RenderImage::pixels` decodes them again. Images an application creates with `RenderImage::new` or `Image::to_image_data` keep their pixels.
+- gpui: `RenderImage::as_bytes` is deprecated and returns `None` for an SVG that GPUI loaded, through `img()`, `Image::use_render_image` or `Image::get_render_image`, which it now keeps without pixels. Use `RenderImage::pixels`, which borrows the pixels of other images and rasterizes such an SVG.
+- gpui: `RenderImage::as_bytes` also returns `None` for a still image that GPUI decoded the same ways, whose pixels it now drops once they are uploaded; `RenderImage::pixels` decodes them again. Images an application creates with `RenderImage::new` or `Image::to_image_data` keep their pixels.
 
 ### Added
 
