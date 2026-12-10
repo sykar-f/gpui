@@ -137,6 +137,21 @@ pub trait Element: 'static + Sized {
     ) {
     }
 
+    /// Whether this element needs a node of its own in the window's dispatch tree, the tree
+    /// that routes key events and actions and tracks focus and views.
+    ///
+    /// An element that returns `false` shares the node of its nearest ancestor that has one,
+    /// which saves building a node for it on every frame. It must then not, in its own
+    /// [`Element::prepaint`] or [`Element::paint`] (its children decide for themselves), call
+    /// any of [`Window::set_key_context`], [`Window::set_focus_handle`],
+    /// [`Window::set_view_id`], [`Window::on_key_event`], [`Window::on_modifiers_changed`],
+    /// [`Window::on_action`] or [`Window::on_action_when`]; debug builds panic if it does.
+    /// The default, `true`, is always correct.
+    #[doc(hidden)]
+    fn needs_dispatch_node(&self) -> bool {
+        true
+    }
+
     /// Convert this element into a dynamically-typed [`AnyElement`].
     fn into_any(self) -> AnyElement {
         AnyElement::new_please_call_into_any_to_avoid_double_box(self)
@@ -394,7 +409,9 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
         request_layout: RequestLayoutState,
     },
     Prepaint {
-        node_id: DispatchNodeId,
+        /// The element's own node when `owns_dispatch_node`, else its nearest ancestor's.
+        dispatch_node: Option<DispatchNodeId>,
+        owns_dispatch_node: bool,
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
         bounds: Bounds<Pixels>,
@@ -531,7 +548,17 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
-                let node_id = window.next_frame.dispatch_tree.push_node();
+                // Most elements set no key context, focus or view and register no keyboard
+                // listeners; they share their nearest ancestor's dispatch node instead of
+                // pushing an empty one, which queries on the tree could not tell apart.
+                let owns_dispatch_node = self.element.needs_dispatch_node();
+                let dispatch_tree = &mut window.next_frame.dispatch_tree;
+                let dispatch_node = if owns_dispatch_node {
+                    Some(dispatch_tree.push_node())
+                } else {
+                    dispatch_tree.active_node_id()
+                };
+                let previous = dispatch_tree.enter_element(owns_dispatch_node);
                 let mut prepaint = self.element.prepaint(
                     global_id.as_ref(),
                     inspector_id.as_ref(),
@@ -540,7 +567,11 @@ impl<E: Element> Drawable<E> {
                     window,
                     cx,
                 );
-                window.next_frame.dispatch_tree.pop_node();
+                let dispatch_tree = &mut window.next_frame.dispatch_tree;
+                dispatch_tree.exit_element(previous);
+                if owns_dispatch_node {
+                    dispatch_tree.pop_node();
+                }
 
                 if pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
@@ -574,7 +605,8 @@ impl<E: Element> Drawable<E> {
                 window.layout_position = parent_position;
 
                 self.phase = ElementDrawPhase::Prepaint {
-                    node_id,
+                    dispatch_node,
+                    owns_dispatch_node,
                     global_id,
                     inspector_id,
                     bounds,
@@ -593,7 +625,8 @@ impl<E: Element> Drawable<E> {
     ) -> (E::RequestLayoutState, E::PrepaintState) {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::Prepaint {
-                node_id,
+                dispatch_node,
+                owns_dispatch_node,
                 global_id,
                 inspector_id,
                 bounds,
@@ -606,7 +639,12 @@ impl<E: Element> Drawable<E> {
                     debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
                 }
 
-                window.next_frame.dispatch_tree.set_active_node(node_id);
+                let dispatch_tree = &mut window.next_frame.dispatch_tree;
+                match dispatch_node {
+                    Some(node_id) if owns_dispatch_node => dispatch_tree.set_active_node(node_id),
+                    ancestor => dispatch_tree.set_active_ancestor(ancestor),
+                }
+                let previous = dispatch_tree.enter_element(owns_dispatch_node);
                 self.element.paint(
                     global_id.as_ref(),
                     inspector_id.as_ref(),
@@ -616,6 +654,7 @@ impl<E: Element> Drawable<E> {
                     window,
                     cx,
                 );
+                window.next_frame.dispatch_tree.exit_element(previous);
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();
@@ -866,6 +905,10 @@ impl Element for Empty {
 
     fn source_location(&self) -> Option<&'static panic::Location<'static>> {
         None
+    }
+
+    fn needs_dispatch_node(&self) -> bool {
+        false
     }
 
     fn request_layout(

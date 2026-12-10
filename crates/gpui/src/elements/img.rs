@@ -285,6 +285,10 @@ impl Element for Img {
         self.interactivity.source_location()
     }
 
+    fn needs_dispatch_node(&self) -> bool {
+        self.interactivity.needs_dispatch_node()
+    }
+
     fn request_layout(
         &mut self,
         global_id: Option<&GlobalElementId>,

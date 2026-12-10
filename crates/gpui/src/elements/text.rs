@@ -178,6 +178,11 @@ impl Element for Text {
         None
     }
 
+    fn needs_dispatch_node(&self) -> bool {
+        // Text sets no key context, focus or view and registers no keyboard listeners.
+        false
+    }
+
     fn a11y_role(&self) -> Option<accesskit::Role> {
         if self.id.is_some() {
             Some(accesskit::Role::Label)
@@ -255,6 +260,11 @@ impl Element for &'static str {
         None
     }
 
+    fn needs_dispatch_node(&self) -> bool {
+        // Text sets no key context, focus or view and registers no keyboard listeners.
+        false
+    }
+
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -324,6 +334,11 @@ impl Element for SharedString {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    fn needs_dispatch_node(&self) -> bool {
+        // Text sets no key context, focus or view and registers no keyboard listeners.
+        false
     }
 
     fn request_layout(
@@ -530,6 +545,11 @@ impl Element for StyledText {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    fn needs_dispatch_node(&self) -> bool {
+        // Text sets no key context, focus or view and registers no keyboard listeners.
+        false
     }
 
     fn request_layout(
@@ -1235,6 +1255,11 @@ impl Element for InteractiveText {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    fn needs_dispatch_node(&self) -> bool {
+        // Text sets no key context, focus or view and registers no keyboard listeners.
+        false
     }
 
     fn a11y_role(&self) -> Option<accesskit::Role> {

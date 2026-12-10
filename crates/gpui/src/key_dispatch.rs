@@ -77,8 +77,16 @@ pub(crate) struct DispatchTree {
     view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
     keymap: Rc<RefCell<Keymap>>,
     action_registry: Rc<ActionRegistry>,
+    /// Whether the element being prepainted or painted has a node of its own. Elements that
+    /// declare they need none share their nearest ancestor's node, so a write from one of them
+    /// would land on that ancestor: debug builds assert that none happens.
+    #[cfg(debug_assertions)]
+    element_has_node: bool,
 }
 
+/// An element without a dispatch node of its own contributes nothing to any query on the tree
+/// (dispatch, focus and view paths, key contexts, listeners), so it shares the node of its
+/// nearest ancestor that has one. See [`crate::Element::needs_dispatch_node`].
 #[derive(Default)]
 pub(crate) struct DispatchNode {
     pub key_listeners: Vec<KeyListener>,
@@ -147,7 +155,44 @@ impl DispatchTree {
             view_node_ids: FxHashMap::default(),
             keymap,
             action_registry,
+            #[cfg(debug_assertions)]
+            element_has_node: true,
         }
+    }
+
+    /// Records whether the element about to be prepainted or painted has a node of its own,
+    /// returning the previous value for [`Self::exit_element`].
+    #[inline(always)]
+    pub(crate) fn enter_element(&mut self, _has_node: bool) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            mem::replace(&mut self.element_has_node, _has_node)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            true
+        }
+    }
+
+    /// Restores what [`Self::enter_element`] replaced.
+    #[inline(always)]
+    pub(crate) fn exit_element(&mut self, _previous: bool) {
+        #[cfg(debug_assertions)]
+        {
+            self.element_has_node = _previous;
+        }
+    }
+
+    #[inline(always)]
+    #[track_caller]
+    fn debug_assert_element_has_node(&self) {
+        #[cfg(debug_assertions)]
+        assert!(
+            self.element_has_node,
+            "an element whose `Element::needs_dispatch_node` returned false wrote to the \
+             dispatch tree: it must return true when it sets a key context, focus handle or \
+             view id, or registers key, modifier or action listeners"
+        );
     }
 
     pub fn clear(&mut self) {
@@ -176,24 +221,29 @@ impl DispatchTree {
     }
 
     pub fn set_active_node(&mut self, node_id: DispatchNodeId) {
-        let next_node_parent = self.nodes[node_id.0].parent;
-        while self.node_stack.last().copied() != next_node_parent && !self.node_stack.is_empty() {
+        self.set_active_ancestor(self.nodes[node_id.0].parent);
+        self.node_stack.push(node_id);
+        let active_node = &self.nodes[node_id.0];
+        if let Some(view_id) = active_node.view_id {
+            self.view_stack.push(view_id)
+        }
+        if let Some(context) = active_node.context.clone() {
+            self.context_stack.push(context);
+        }
+    }
+
+    /// Makes `node_id` the active node, as painting an element without a node of its own
+    /// needs: the stacks then hold exactly what they would hold while painting the node's
+    /// own element, which is what they held for the elements without a node that share it.
+    pub fn set_active_ancestor(&mut self, node_id: Option<DispatchNodeId>) {
+        while self.node_stack.last().copied() != node_id && !self.node_stack.is_empty() {
             self.pop_node();
         }
 
-        if self.node_stack.last().copied() == next_node_parent {
-            self.node_stack.push(node_id);
-            let active_node = &self.nodes[node_id.0];
-            if let Some(view_id) = active_node.view_id {
-                self.view_stack.push(view_id)
-            }
-            if let Some(context) = active_node.context.clone() {
-                self.context_stack.push(context);
-            }
-        } else {
+        if self.node_stack.last().copied() != node_id {
             debug_assert_eq!(self.node_stack.len(), 0);
 
-            let mut current_node_id = Some(node_id);
+            let mut current_node_id = node_id;
             while let Some(node_id) = current_node_id {
                 let node = &self.nodes[node_id.0];
                 if let Some(context) = node.context.clone() {
@@ -213,11 +263,13 @@ impl DispatchTree {
     }
 
     pub fn set_key_context(&mut self, context: KeyContext) {
+        self.debug_assert_element_has_node();
         self.active_node().context = Some(context.clone());
         self.context_stack.push(context);
     }
 
     pub fn set_focus_id(&mut self, focus_id: FocusId) {
+        self.debug_assert_element_has_node();
         let node_id = *self.node_stack.last().unwrap();
         self.nodes[node_id.0].focus_id = Some(focus_id);
         self.focusable_node_ids.insert(focus_id, node_id);
@@ -225,6 +277,7 @@ impl DispatchTree {
 
     pub fn set_view_id(&mut self, view_id: EntityId) {
         if self.view_stack.last().copied() != Some(view_id) {
+            self.debug_assert_element_has_node();
             let node_id = *self.node_stack.last().unwrap();
             self.nodes[node_id.0].view_id = Some(view_id);
             self.view_node_ids.insert(view_id, node_id);
@@ -244,6 +297,8 @@ impl DispatchTree {
     }
 
     fn move_node(&mut self, source: &mut DispatchNode) {
+        // The node being moved is its element's own node.
+        let previous = self.enter_element(true);
         self.push_node();
         if let Some(context) = source.context.clone() {
             self.set_key_context(context);
@@ -259,6 +314,7 @@ impl DispatchTree {
         target.key_listeners = mem::take(&mut source.key_listeners);
         target.action_listeners = mem::take(&mut source.action_listeners);
         target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
+        self.exit_element(previous);
     }
 
     pub fn reuse_subtree(
@@ -321,10 +377,12 @@ impl DispatchTree {
     }
 
     pub fn on_key_event(&mut self, listener: KeyListener) {
+        self.debug_assert_element_has_node();
         self.active_node().key_listeners.push(listener);
     }
 
     pub fn on_modifiers_changed(&mut self, listener: ModifiersChangedListener) {
+        self.debug_assert_element_has_node();
         self.active_node()
             .modifiers_changed_listeners
             .push(listener);
@@ -335,6 +393,7 @@ impl DispatchTree {
         action_type: TypeId,
         listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
     ) {
+        self.debug_assert_element_has_node();
         self.active_node()
             .action_listeners
             .push(DispatchActionListener {
@@ -2196,5 +2255,318 @@ mod tests {
 
         cx.simulate_keystrokes("ctrl-b [");
         test.update(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "["))
+    }
+}
+
+/// Elements without a dispatch node of their own (plain wrapper divs, text) mixed with elements
+/// that have one: key, action and focus queries must give the same answers as when every
+/// element had a node, whether the subtree was drawn this frame or reused from a cached view.
+#[cfg(test)]
+mod sparse_tree_tests {
+    use crate::{
+        App, AppContext as _, Bounds, Context, Element, Entity, FocusHandle, GlobalElementId,
+        InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding, KeyContext,
+        LayoutId, ParentElement as _, Pixels, Render, Style, StyleRefinement, Styled as _,
+        TestAppContext, VisualTestContext, Window, deferred, div, px,
+    };
+    use std::{
+        any::Any,
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    actions!(
+        sparse_dispatch_test,
+        [RootAction, PanelAction, InnerAction, PopoverAction]
+    );
+
+    type Log = Rc<RefCell<Vec<&'static str>>>;
+
+    fn record(log: &Log, entry: &'static str) -> impl Fn(&dyn Any) + 'static {
+        let log = log.clone();
+        move |_| log.borrow_mut().push(entry)
+    }
+
+    struct Panel {
+        panel_focus: FocusHandle,
+        inner_focus: FocusHandle,
+        popover_focus: FocusHandle,
+        log: Log,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let (panel, inner, popover) = (
+                record(&self.log, "panel"),
+                record(&self.log, "inner"),
+                record(&self.log, "popover"),
+            );
+            // Only the divs with a key context or focus handle take a node; the wrappers and
+            // text between them share their ancestors' nodes.
+            div().size_full().child(
+                div()
+                    .key_context("Panel")
+                    .track_focus(&self.panel_focus)
+                    .on_action(move |action: &PanelAction, _, _| panel(action))
+                    .size_full()
+                    .child(
+                        div().child("label").child(
+                            div().child(
+                                div()
+                                    .key_context("Inner")
+                                    .track_focus(&self.inner_focus)
+                                    .on_action(move |action: &InnerAction, _, _| inner(action))
+                                    .size(px(10.))
+                                    .child("inner"),
+                            ),
+                        ),
+                    )
+                    .child(
+                        div().child(deferred(
+                            div().child(
+                                div()
+                                    .key_context("Popover")
+                                    .track_focus(&self.popover_focus)
+                                    .on_action(move |action: &PopoverAction, _, _| {
+                                        popover(action)
+                                    })
+                                    .size(px(20.)),
+                            ),
+                        )),
+                    ),
+            )
+        }
+    }
+
+    struct Root {
+        panel: Entity<Panel>,
+        cached: bool,
+        log: Log,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let root = record(&self.log, "root");
+            let panel = if self.cached {
+                self.panel
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element()
+            } else {
+                self.panel.clone().into_any_element()
+            };
+            div()
+                .key_context("Root")
+                .on_action(move |action: &RootAction, _, _| root(action))
+                .size_full()
+                .child(div().size_full().child(panel))
+        }
+    }
+
+    fn context_names(window: &Window) -> Vec<&'static str> {
+        window
+            .context_stack()
+            .iter()
+            .map(|context| {
+                ["Root", "Panel", "Inner", "Popover"]
+                    .into_iter()
+                    .find(|name| context.contains(name))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn check_dispatch(cx: &mut VisualTestContext, panel: &Entity<Panel>, log: &Log) {
+        let (panel_focus, inner_focus, popover_focus) = cx.update(|_, cx| {
+            let panel = panel.read(cx);
+            (
+                panel.panel_focus.clone(),
+                panel.inner_focus.clone(),
+                panel.popover_focus.clone(),
+            )
+        });
+
+        cx.update(|window, cx| window.focus(&inner_focus, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert_eq!(context_names(window), ["Root", "Panel", "Inner"]);
+            assert!(panel_focus.contains_focused(window, cx));
+            assert!(panel_focus.contains(&inner_focus, window));
+            assert!(!inner_focus.contains(&panel_focus, window));
+            assert!(window.is_action_available(&InnerAction, cx));
+            assert!(window.is_action_available(&PanelAction, cx));
+            assert!(window.is_action_available(&RootAction, cx));
+            assert!(!window.is_action_available(&PopoverAction, cx));
+        });
+        log.borrow_mut().clear();
+        cx.simulate_keystrokes("a p r c");
+        assert_eq!(*log.borrow(), ["inner", "panel", "root"]);
+
+        // The popover is drawn later, from a deferred draw, below the nodes of those of its
+        // ancestors that have one.
+        cx.update(|window, cx| window.focus(&popover_focus, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            assert_eq!(context_names(window), ["Root", "Panel", "Popover"]);
+            assert!(panel_focus.contains(&popover_focus, window));
+            assert!(!inner_focus.contains(&popover_focus, window));
+        });
+        log.borrow_mut().clear();
+        cx.simulate_keystrokes("a p r c");
+        assert_eq!(*log.borrow(), ["panel", "root", "popover"]);
+
+        // Tab order runs through elements with and without nodes alike.
+        cx.update(|window, cx| {
+            window.focus(&inner_focus, cx);
+            window.focus_next(cx);
+            assert!(popover_focus.is_focused(window));
+            window.focus_next(cx);
+            assert!(inner_focus.is_focused(window));
+        });
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        cached: bool,
+    ) -> (
+        Entity<Root>,
+        Entity<Panel>,
+        Log,
+        Rc<Cell<usize>>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("a", InnerAction, Some("Inner")),
+                KeyBinding::new("p", PanelAction, Some("Panel")),
+                KeyBinding::new("r", RootAction, Some("Root")),
+                KeyBinding::new("c", PopoverAction, Some("Popover")),
+            ])
+        });
+        let log = Log::default();
+        let renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            let panel = cx.new(|cx| Panel {
+                panel_focus: cx.focus_handle(),
+                inner_focus: cx.focus_handle().tab_stop(true),
+                popover_focus: cx.focus_handle().tab_stop(true),
+                log: log.clone(),
+                renders: renders.clone(),
+            });
+            Root {
+                panel,
+                cached,
+                log: log.clone(),
+            }
+        });
+        cx.update(|window, _| window.activate_window());
+        let panel = cx.update(|_, cx| root.read(cx).panel.clone());
+        (root, panel, log, renders, cx)
+    }
+
+    #[gpui::test]
+    fn test_dispatch_through_elements_without_nodes(cx: &mut TestAppContext) {
+        let (_, panel, log, _, cx) = open(cx, false);
+        cx.run_until_parked();
+        // Two views, ten divs, the deferred element and two texts, of which the views, the
+        // deferred element and the four divs with a key context take nodes.
+        let elements = 15;
+        let nodes = cx.update(|window, _| window.rendered_frame.dispatch_tree.len());
+        assert!(
+            nodes <= elements / 2,
+            "plain divs and text should not take dispatch nodes ({nodes} nodes)"
+        );
+        check_dispatch(cx, &panel, &log);
+    }
+
+    #[gpui::test]
+    fn test_dispatch_through_reused_view_mixing_elements_with_and_without_nodes(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, panel, log, renders, cx) = open(cx, true);
+        cx.run_until_parked();
+        check_dispatch(cx, &panel, &log);
+
+        // Redraw the root only: the panel's subtree, deferred draw included, is reused, and
+        // reusing a reused range must keep working too.
+        for _ in 0..3 {
+            let renders_before = renders.get();
+            cx.update(|_, cx| root.update(cx, |_, cx| cx.notify()));
+            cx.run_until_parked();
+            assert_eq!(renders.get(), renders_before, "the panel should be reused");
+            check_dispatch(cx, &panel, &log);
+        }
+    }
+
+    /// An element claiming to need no node that still writes to the dispatch tree.
+    struct NodelessWriter;
+
+    impl Element for NodelessWriter {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<crate::ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn needs_dispatch_node(&self) -> bool {
+            false
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, ()) {
+            (window.request_layout(Style::default(), [], cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut (),
+            window: &mut Window,
+            _: &mut App,
+        ) {
+            window.set_key_context(KeyContext::parse("Wrong").unwrap());
+        }
+    }
+
+    struct NodelessWriterView;
+
+    impl Render for NodelessWriterView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().key_context("Root").child(NodelessWriter)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    #[should_panic(expected = "needs_dispatch_node")]
+    fn test_writing_without_a_node_is_detected(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| NodelessWriterView);
+        cx.run_until_parked();
     }
 }

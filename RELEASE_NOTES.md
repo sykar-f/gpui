@@ -72,6 +72,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: `canvas` keeps its style refinement in a box from the per-thread style pool.
 - gpui: The window's text system finds the last two fonts it resolved without hashing them.
 - gpui: Layout nodes are matched to elements by their position below the nearest ancestor with an ID, not only by request order, so elements without an ID keep their layout when an element before them appears or disappears. Frames that change nothing pay a few tenths of a percent for the bookkeeping.
+- gpui: Elements that set no key context, focus handle or view and register no keyboard or action listeners, such as plain `div`s, `svg`, `img` and text, no longer add a node to the dispatch tree each frame; they share their nearest ancestor's. Custom elements keep their own node unless they override the hidden `Element::needs_dispatch_node` method to return `false`, and debug builds panic if such an element then writes to the dispatch tree.
 
 ### Fixed
 

@@ -2225,6 +2225,15 @@ impl Element for Div {
         }
     }
 
+    fn needs_dispatch_node(&self) -> bool {
+        // The callbacks run application code inside this element's prepaint or paint, which
+        // may write to the dispatch tree.
+        self.interactivity.needs_dispatch_node()
+            || self.prepaint_listener.is_some()
+            || self.image_cache.is_some()
+            || self.prepaint_order_fn.is_some()
+    }
+
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
     fn request_layout(
         &mut self,
@@ -2572,6 +2581,21 @@ impl Interactivity {
             #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_selector: Default::default(),
         }
+    }
+
+    /// Whether an element with this interactivity needs a dispatch node of its own, see
+    /// [`Element::needs_dispatch_node`]. Every write the interactivity makes to the dispatch
+    /// tree in prepaint or paint follows from one of these fields: the key context, the
+    /// focus handle (set in prepaint, and the keyboard click listeners of a focused element
+    /// in paint), and the keyboard and action listeners.
+    pub(crate) fn needs_dispatch_node(&self) -> bool {
+        self.key_context.is_some()
+            || self.focusable
+            || self.tracked_focus_handle.is_some()
+            || !self.key_down_listeners.is_empty()
+            || !self.key_up_listeners.is_empty()
+            || !self.modifiers_changed_listeners.is_empty()
+            || !self.action_listeners.is_empty()
     }
 
     /// Layout this element according to this interactivity state's configured styles
@@ -3201,6 +3225,12 @@ impl Interactivity {
                         && window.modifiers().secondary(cx)
                     {
                         let secondary_held = window.modifiers().secondary(cx);
+                        // An element without a dispatch node of its own puts this listener on
+                        // its nearest ancestor's node, which is on the dispatch path whenever
+                        // its own would be. The listener only refreshes the window, so firing
+                        // in those extra cases is harmless.
+                        let dispatch_tree = &mut window.next_frame.dispatch_tree;
+                        let previous = dispatch_tree.enter_element(true);
                         window.on_key_event({
                             move |e: &crate::ModifiersChangedEvent, _phase, window, cx| {
                                 if e.modifiers.secondary(cx) != secondary_held
@@ -3210,6 +3240,7 @@ impl Interactivity {
                                 }
                             }
                         });
+                        window.next_frame.dispatch_tree.exit_element(previous);
 
                         let was_hovered = hitbox.is_hovered(window);
                         let current_view = window.current_view();
@@ -4768,6 +4799,10 @@ where
         builder: &mut crate::A11ySubtreeBuilder,
     ) {
         self.element.a11y_synthetic_children(prepaint, builder);
+    }
+
+    fn needs_dispatch_node(&self) -> bool {
+        self.element.needs_dispatch_node()
     }
 
     fn request_layout(
