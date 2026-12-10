@@ -99,6 +99,21 @@ struct AppleTextSystemState {
     /// The characters before which a font run may be cut after a space, keyed like
     /// `sized_fonts`. See `probe_space_cuts`.
     space_cuts: FxHashMap<(FontId, u32), u128>,
+    line_pieces: Vec<LinePiece>,
+    #[cfg(test)]
+    stats: LayoutStats,
+}
+
+/// What `layout_line` did, for tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct LayoutStats {
+    /// Lines that CoreText shaped, whole lines and pieces alike, the probe's aside.
+    core_text_lines: usize,
+    /// Lines laid out from cached pieces of which at least one was cut from a run.
+    composed_cut_lines: usize,
+    /// Lines laid out whole because the rounding of their width was in doubt.
+    width_fallbacks: usize,
 }
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
@@ -109,8 +124,21 @@ const MAX_SIZED_FONTS: usize = 256;
 const MAX_RUN_LAYOUTS: usize = 3584;
 const MAX_RUN_LAYOUT_BYTES: usize = 768 << 10;
 
-/// Longer lines are laid out whole, without consulting `run_layouts`.
+/// Longer lines are laid out from `run_layouts` only if they cut into pieces no longer than
+/// `MAX_LONG_LINE_PIECE_LEN`, as prose does. Others, such as minified code, would fill the
+/// cache with long entries that no other line shares, so they are laid out whole.
 const MAX_RUN_LAYOUT_LINE_LEN: usize = 512;
+const MAX_LONG_LINE_PIECE_LEN: usize = 128;
+
+/// Font runs at least this long are cut into pieces after spaces (see `probe_space_cuts`), so
+/// that a paragraph that changes, or that wraps the same words differently, reuses the
+/// pieces it shares with the text laid out before. Shorter runs, such as code tokens and
+/// labels, are cached whole, and their fonts never probed.
+const MIN_CUT_RUN_LEN: usize = 32;
+
+/// Starts the text of the `run_layouts` key of a piece cut from a run after a space, which
+/// is shaped after that space; printable ASCII, the only text cached, never contains it.
+const AFTER_CUT_KEY_MARK: u8 = 0;
 
 /// Every printable ASCII character but the space, as bits `1 << (byte - b' ')`.
 const ALL_SPACE_CUTS: u128 = ((1 << 95) - 1) & !1;
@@ -129,7 +157,8 @@ struct RunLayout {
 struct GlyphRunLayout {
     font_id: FontId,
     is_emoji: bool,
-    /// The run's typographic width, which CoreText adds up for the width of the line.
+    /// The run's typographic width, which CoreText adds up for the width of the line, or NaN
+    /// if the glyphs are part of a CoreText run that was cut into pieces.
     width: f64,
     glyphs: Box<[RunGlyph]>,
 }
@@ -152,6 +181,18 @@ struct ProbeGlyph {
     index: usize,
     advance: u64,
     y: u64,
+}
+
+/// A part of a line that `run_layouts` caches: a font run, or a piece cut from one after a
+/// space.
+#[derive(Clone, Copy)]
+struct LinePiece {
+    start: usize,
+    end: usize,
+    run_ix: usize,
+    /// Whether the piece follows a cut, so is shaped after a space (see `probe_space_cuts`).
+    after_cut: bool,
+    cached: bool,
 }
 
 impl RunLayout {
@@ -192,6 +233,9 @@ impl AppleTextSystem {
             run_layout_key: Vec::new(),
             run_advances: Vec::new(),
             space_cuts: FxHashMap::default(),
+            line_pieces: Vec::new(),
+            #[cfg(test)]
+            stats: LayoutStats::default(),
         }))
     }
 }
@@ -652,83 +696,172 @@ impl AppleTextSystemState {
 
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
         if run_layouts_compose(text, font_runs) {
-            self.layout_line_from_runs(text, font_size, font_runs)
+            let mut pieces = std::mem::take(&mut self.line_pieces);
+            pieces.clear();
+            self.cut_line(text, font_size, font_runs, &mut pieces);
+            let layout = if text.len() > MAX_RUN_LAYOUT_LINE_LEN
+                && pieces
+                    .iter()
+                    .any(|piece| piece.end - piece.start > MAX_LONG_LINE_PIECE_LEN)
+            {
+                self.layout_whole_line(text, font_size, font_runs, None)
+            } else {
+                self.layout_line_from_pieces(text, font_size, font_runs, &mut pieces)
+            };
+            self.line_pieces = pieces;
+            layout
         } else {
-            self.layout_whole_line(text, font_size, font_runs, false)
+            self.layout_whole_line(text, font_size, font_runs, None)
         }
     }
 
-    /// Lays out a line that `run_layouts_compose` accepts from the layouts of its font runs,
-    /// shaping only the runs that are not cached yet.
-    fn layout_line_from_runs(
+    /// Cuts a line that `run_layouts_compose` accepts into the pieces that `run_layouts`
+    /// caches: its font runs, with the long ones cut after spaces where their font allows.
+    fn cut_line(
         &mut self,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
-    ) -> LineLayout {
-        let mut missing = SmallVec::<[usize; 8]>::new();
+        pieces: &mut Vec<LinePiece>,
+    ) {
+        let bytes = text.as_bytes();
         let mut run_start = 0;
-        for (ix, run) in font_runs.iter().enumerate() {
-            let run_text = &text[run_start..run_start + run.len];
-            run_start += run.len;
-            set_run_layout_key(
-                &mut self.run_layout_key,
-                run.font_id,
-                run_font_size(font_size, ix),
-                run_text,
-            );
-            if !self
-                .run_layouts
-                .contains_key(self.run_layout_key.as_slice())
-            {
-                missing.push(ix);
+        for (run_ix, run) in font_runs.iter().enumerate() {
+            let run_end = run_start + run.len;
+            let mut piece_start = run_start;
+            if run.len >= MIN_CUT_RUN_LEN {
+                let mut cuts = None;
+                for ix in run_start + 1..run_end {
+                    if bytes[ix - 1] != b' ' || bytes[ix] == b' ' {
+                        continue;
+                    }
+                    let cuts = *cuts.get_or_insert_with(|| {
+                        self.space_cuts(run.font_id, run_font_size(font_size, run_ix))
+                    });
+                    if cuts & (1 << (bytes[ix] - b' ')) != 0 {
+                        pieces.push(LinePiece {
+                            start: piece_start,
+                            end: ix,
+                            run_ix,
+                            after_cut: piece_start > run_start,
+                            cached: false,
+                        });
+                        piece_start = ix;
+                    }
+                }
             }
+            pieces.push(LinePiece {
+                start: piece_start,
+                end: run_end,
+                run_ix,
+                after_cut: piece_start > run_start,
+                cached: false,
+            });
+            run_start = run_end;
         }
-        // Shaping a run alone costs about as much as shaping it within its line.
-        if missing.len() * 2 > font_runs.len() {
-            return self.layout_whole_line(text, font_size, font_runs, true);
-        }
-        for ix in missing {
-            let run_start = font_runs[..ix].iter().map(|run| run.len).sum::<usize>();
-            let run = font_runs[ix];
-            self.shape_run(
-                &text[run_start..run_start + run.len],
-                run_font_size(font_size, ix),
-                run,
-            );
-        }
+    }
 
+    /// Lays out a line from the layouts of its pieces, shaping only the pieces that are not
+    /// cached yet.
+    fn layout_line_from_pieces(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        pieces: &mut [LinePiece],
+    ) -> LineLayout {
+        let mut missing = 0;
+        for piece in pieces.iter_mut() {
+            set_piece_key(&mut self.run_layout_key, text, font_size, font_runs, piece);
+            piece.cached = self
+                .run_layouts
+                .contains_key(self.run_layout_key.as_slice());
+            missing += usize::from(!piece.cached);
+        }
+        // Shaping a piece alone costs about as much as shaping it within its line.
+        if missing * 2 > pieces.len() {
+            return self.layout_whole_line(text, font_size, font_runs, Some(pieces));
+        }
+        // Shape the missing pieces of a run together: what holds for one piece holds for
+        // several, and a streamed paragraph misses the few at its end.
+        let mut ix = 0;
+        while ix < pieces.len() {
+            if pieces[ix].cached {
+                ix += 1;
+                continue;
+            }
+            let mut end = ix + 1;
+            while end < pieces.len() && !pieces[end].cached && pieces[end].run_ix == pieces[ix].run_ix
+            {
+                end += 1;
+            }
+            let batch = &pieces[ix..end];
+            let (run_ix, after_space) = (batch[0].run_ix, batch[0].after_cut);
+            let (start, stop) = (batch[0].start, batch[batch.len() - 1].end);
+            #[cfg(test)]
+            {
+                self.stats.core_text_lines += 1;
+            }
+            let line = self.line_alone(
+                &text[start..stop],
+                font_runs[run_ix].font_id,
+                run_font_size(font_size, run_ix),
+                after_space,
+            );
+            let glyph_runs = line
+                .glyph_runs()
+                .iter()
+                .map(|glyph_run| (self.font_id_for_run(&glyph_run), glyph_run.clone()))
+                .collect::<SmallVec<[_; 2]>>();
+            self.cache_run_layouts(
+                text,
+                font_size,
+                font_runs,
+                batch,
+                start,
+                after_space,
+                &glyph_runs,
+            );
+            ix = end;
+        }
+        match self.compose_line(text, font_size, font_runs, pieces) {
+            Some(layout) => layout,
+            None => self.layout_whole_line(text, font_size, font_runs, None),
+        }
+    }
+
+    /// Lays out a line from the cached layouts of all its pieces, or returns `None` if one is
+    /// missing or the width cannot be told exactly.
+    fn compose_line(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        pieces: &[LinePiece],
+    ) -> Option<LineLayout> {
+        let mut layouts = SmallVec::<[(usize, &RunLayout); 16]>::with_capacity(pieces.len());
+        for piece in pieces {
+            set_piece_key(&mut self.run_layout_key, text, font_size, font_runs, piece);
+            layouts.push((
+                piece.start,
+                self.run_layouts.get(self.run_layout_key.as_slice())?,
+            ));
+        }
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
-        let mut layouts = SmallVec::<[(usize, &RunLayout); 16]>::with_capacity(font_runs.len());
-        let mut run_start = 0;
-        for (ix, run) in font_runs.iter().enumerate() {
+        for run in font_runs {
             let font_metrics = self.fonts[run.font_id.0].metrics();
             let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
             max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
             max_descent = max_descent.max(-font_metrics.descent * font_scale);
-
-            let run_text = &text[run_start..run_start + run.len];
-            set_run_layout_key(
-                &mut self.run_layout_key,
-                run.font_id,
-                run_font_size(font_size, ix),
-                run_text,
-            );
-            let Some(layout) = self.run_layouts.get(self.run_layout_key.as_slice()) else {
-                drop(layouts);
-                return self.layout_whole_line(text, font_size, font_runs, false);
-            };
-            layouts.push((run_start, layout));
-            run_start += run.len;
         }
 
         let glyph_runs = || {
-            layouts.iter().flat_map(|&(run_start, layout)| {
+            layouts.iter().flat_map(|&(piece_start, layout)| {
                 layout
                     .glyph_runs
                     .iter()
-                    .map(move |glyph_run| (run_start, glyph_run))
+                    .map(move |glyph_run| (piece_start, glyph_run))
             })
         };
         // Adjacent CoreText runs in the same font make one shaped run.
@@ -751,7 +884,9 @@ impl AppleTextSystemState {
         let mut run_ix = 0;
         let mut x = 0.0f64;
         let mut width = 0.0f64;
-        for (run_start, glyph_run) in glyph_runs() {
+        let mut magnitude = 0.0f64;
+        let mut lowest_bit = i32::MAX;
+        for (piece_start, glyph_run) in glyph_runs() {
             if runs[run_ix].font_id != glyph_run.font_id {
                 run_ix += 1;
             }
@@ -760,32 +895,54 @@ impl AppleTextSystemState {
                 glyphs.push(ShapedGlyph {
                     id: glyph.id,
                     position: point(px(x as f32), px(glyph.y)),
-                    index: run_start + glyph.index as usize,
+                    index: piece_start + glyph.index as usize,
                     is_emoji: glyph_run.is_emoji,
                 });
                 x += glyph.advance;
+                magnitude += glyph.advance.abs();
+                lowest_bit = lowest_bit.min(lowest_bit_exponent(glyph.advance));
             }
             width += glyph_run.width;
         }
-        LineLayout {
+        if pieces.len() > font_runs.len() || width.is_nan() {
+            // CoreText adds up the advances of a run in an order of its own, which can differ
+            // from their running sum in the last bits, so the width of a run that was cut is
+            // only known within the error of a sum of its advances (doubled, since both sums
+            // err). The line takes the running sum where the error cannot round it to
+            // another `f32`, and is laid out whole otherwise, about once in 10^4 lines. Sums
+            // of advances that are all multiples of one power of two, as a font with 2048
+            // units per em gives at a whole pixel size, are exact in any order; they need no
+            // margin, and often sit halfway between two `f32`s, which a margin would refuse.
+            let glyph_count = runs.iter().map(|run| run.glyphs.len()).sum::<usize>();
+            let exact = lowest_bit == i32::MAX
+                || lowest_bit >= -1000
+                    && magnitude < 2f64.powi(lowest_bit + f64::MANTISSA_DIGITS as i32 - 1);
+            let error = if exact {
+                0.0
+            } else {
+                4.0 * (glyph_count + 1) as f64 * f64::EPSILON * magnitude
+            };
+            if (x - error) as f32 != (x + error) as f32 {
+                #[cfg(test)]
+                {
+                    self.stats.width_fallbacks += 1;
+                }
+                return None;
+            }
+            width = x;
+            #[cfg(test)]
+            {
+                self.stats.composed_cut_lines += usize::from(pieces.len() > font_runs.len());
+            }
+        }
+        Some(LineLayout {
             runs,
             font_size,
             width: width.into(),
             ascent: max_ascent.into(),
             descent: max_descent.into(),
             len: text.len(),
-        }
-    }
-
-    /// Shapes one font run on its own, as `layout_whole_line` sets it, and caches its layout.
-    fn shape_run(&mut self, text: &str, font_size: Pixels, run: FontRun) {
-        let line = self.line_alone(text, run.font_id, font_size, false);
-        let glyph_runs = line
-            .glyph_runs()
-            .iter()
-            .map(|glyph_run| (self.font_id_for_run(&glyph_run), glyph_run.clone()))
-            .collect::<SmallVec<[_; 2]>>();
-        self.cache_run_layouts(text, font_size, &[run], &glyph_runs);
+        })
     }
 
     /// Shapes text in one font on its own, as `layout_whole_line` sets a run of it, or after
@@ -816,7 +973,6 @@ impl AppleTextSystemState {
 
     /// The characters before which a run of printable ASCII in this font at this exact size
     /// may be cut after a space, as bits `1 << (byte - b' ')`.
-    #[cfg_attr(not(test), expect(dead_code))]
     fn space_cuts(&mut self, font_id: FontId, font_size: Pixels) -> u128 {
         let key = (font_id, f32::from(font_size).to_bits());
         if let Some(&cuts) = self.space_cuts.get(&key) {
@@ -1001,41 +1157,30 @@ impl AppleTextSystemState {
         self.id_for_native_font(font)
     }
 
-    /// Caches the layout of each font run of a line accepted by `run_layouts_compose` from the
-    /// CoreText runs of the line, which never span two font runs.
+    /// Caches the layout of each of `pieces` of a line accepted by `run_layouts_compose` from
+    /// the CoreText runs that shaped them, which never span two font runs. The shaped text
+    /// starts at `shaped_start` in the line, after a space if `after_space`.
+    #[allow(clippy::too_many_arguments)]
     fn cache_run_layouts(
         &mut self,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
+        pieces: &[LinePiece],
+        shaped_start: usize,
+        after_space: bool,
         glyph_runs: &[(FontId, CTRun)],
     ) {
-        let mut run_starts = SmallVec::<[usize; 16]>::with_capacity(font_runs.len() + 1);
-        run_starts.push(0);
-        for run in font_runs {
-            run_starts.push(run_starts.last().unwrap() + run.len);
-        }
-        let mut layouts = font_runs
+        let mut layouts = pieces
             .iter()
             .map(|_| RunLayout::default())
             .collect::<SmallVec<[RunLayout; 8]>>();
+        let mut piece_ix = 0;
+        let mut skipped_space = false;
+        let mut part = Vec::new();
         for (font_id, glyph_run) in glyph_runs {
-            // ASCII text has equal UTF-16 and UTF-8 indices.
+            let is_emoji = self.is_emoji(*font_id);
             let indices = glyph_run.string_indices();
-            let Some(&first_index) = indices.first() else {
-                return;
-            };
-            let run_ix = run_starts.partition_point(|&start| start as isize <= first_index) - 1;
-            if run_ix >= font_runs.len() {
-                return;
-            }
-            let (start, end) = (run_starts[run_ix], run_starts[run_ix + 1]);
-            if indices
-                .iter()
-                .any(|&ix| ix < start as isize || ix >= end as isize)
-            {
-                return;
-            }
             let advances = &mut self.run_advances;
             advances.clear();
             advances.resize(indices.len(), CGSize::new(0., 0.));
@@ -1048,33 +1193,84 @@ impl AppleTextSystemState {
                     advances.as_mut_ptr(),
                 );
             }
-            let glyphs = glyph_run
+            // The piece whose glyphs `part` holds, and how many pieces the run went to.
+            let mut part_piece = None;
+            let mut parts = 0;
+            for (((&id, position), &index), advance) in glyph_run
                 .glyphs()
                 .iter()
                 .zip(glyph_run.positions().iter())
                 .zip(indices.iter())
                 .zip(advances.iter())
-                .map(|(((&id, position), &index), advance)| RunGlyph {
+            {
+                // ASCII text has equal UTF-16 and UTF-8 indices.
+                let Some(ix) = (shaped_start + index as usize).checked_sub(usize::from(after_space))
+                else {
+                    return;
+                };
+                if ix < pieces[0].start {
+                    // The space the text was shaped after.
+                    if !after_space || skipped_space || part_piece.is_some() {
+                        return;
+                    }
+                    skipped_space = true;
+                    continue;
+                }
+                while piece_ix < pieces.len() && ix >= pieces[piece_ix].end {
+                    piece_ix += 1;
+                }
+                let Some(piece) = pieces.get(piece_ix) else {
+                    return;
+                };
+                if ix < piece.start {
+                    return;
+                }
+                if part_piece != Some(piece_ix) {
+                    if let Some(previous) = part_piece {
+                        if pieces[previous].run_ix != piece.run_ix {
+                            return;
+                        }
+                        layouts[previous].glyph_runs.push(GlyphRunLayout {
+                            font_id: *font_id,
+                            is_emoji,
+                            width: f64::NAN,
+                            glyphs: std::mem::take(&mut part).into(),
+                        });
+                    }
+                    // A piece starts with the glyph of its first character, unless a ligature
+                    // or a reordering joined it to the piece before, which a cut must not split.
+                    if layouts[piece_ix].glyph_runs.is_empty() && ix != piece.start {
+                        return;
+                    }
+                    part_piece = Some(piece_ix);
+                    parts += 1;
+                }
+                part.push(RunGlyph {
                     advance: advance.width,
                     id: GlyphId(id as u32),
-                    index: (index as usize - start) as u32,
+                    index: (ix - piece.start) as u32,
                     y: position.y as f32,
-                })
-                .collect();
-            layouts[run_ix].glyph_runs.push(GlyphRunLayout {
-                font_id: *font_id,
-                is_emoji: self.is_emoji(*font_id),
-                width: glyph_run.get_typographic_bounds().width,
-                glyphs,
-            });
+                });
+            }
+            if let Some(piece_ix) = part_piece {
+                layouts[piece_ix].glyph_runs.push(GlyphRunLayout {
+                    font_id: *font_id,
+                    is_emoji,
+                    width: if parts == 1 {
+                        glyph_run.get_typographic_bounds().width
+                    } else {
+                        f64::NAN
+                    },
+                    glyphs: std::mem::take(&mut part).into(),
+                });
+            }
         }
-        for (ix, (run, layout)) in font_runs.iter().zip(layouts).enumerate() {
-            set_run_layout_key(
-                &mut self.run_layout_key,
-                run.font_id,
-                run_font_size(font_size, ix),
-                &text[run_starts[ix]..run_starts[ix + 1]],
-            );
+        if skipped_space != after_space || layouts.iter().any(|layout| layout.glyph_runs.is_empty())
+        {
+            return;
+        }
+        for (piece, layout) in pieces.iter().zip(layouts) {
+            set_piece_key(&mut self.run_layout_key, text, font_size, font_runs, piece);
             if !self
                 .run_layouts
                 .contains_key(self.run_layout_key.as_slice())
@@ -1098,8 +1294,12 @@ impl AppleTextSystemState {
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
-        cache_runs: bool,
+        cache_pieces: Option<&[LinePiece]>,
     ) -> LineLayout {
+        #[cfg(test)]
+        {
+            self.stats.core_text_lines += 1;
+        }
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
         let mut max_ascent = 0.0f32;
@@ -1203,7 +1403,7 @@ impl AppleTextSystemState {
         let mut cached_runs = SmallVec::<[(FontId, CTRun); 8]>::new();
         for run in glyph_runs.into_iter() {
             let font_id = self.font_id_for_run(&run);
-            if cache_runs {
+            if cache_pieces.is_some() {
                 cached_runs.push((font_id, run.clone()));
             }
 
@@ -1239,8 +1439,8 @@ impl AppleTextSystemState {
                 });
             }
         }
-        if cache_runs {
-            self.cache_run_layouts(text, font_size, font_runs, &cached_runs);
+        if let Some(pieces) = cache_pieces {
+            self.cache_run_layouts(text, font_size, font_runs, pieces, 0, false, &cached_runs);
         }
         let typographic_bounds = line.get_typographic_bounds();
         LineLayout {
@@ -1258,13 +1458,29 @@ impl AppleTextSystemState {
 /// advance to stops measured from the start of the line, and bidi reordering, script
 /// itemization and characters that CoreText drops span runs, so only printable ASCII qualifies.
 fn run_layouts_compose(text: &str, font_runs: &[FontRun]) -> bool {
-    text.len() <= MAX_RUN_LAYOUT_LINE_LEN
-        && !font_runs.is_empty()
+    !font_runs.is_empty()
         && font_runs.iter().all(|run| run.len > 0)
         && text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
 }
 
 /// The size `layout_whole_line` sets a run at when no run of the line is empty.
+/// The exponent of the lowest set bit of a finite number, `i32::MAX` for zero.
+fn lowest_bit_exponent(value: f64) -> i32 {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let mantissa = bits & ((1 << 52) - 1);
+    let (mantissa, exponent) = if exponent == 0 {
+        (mantissa, -1074)
+    } else {
+        (mantissa | 1 << 52, exponent - 1075)
+    };
+    if mantissa == 0 {
+        i32::MAX
+    } else {
+        exponent + mantissa.trailing_zeros() as i32
+    }
+}
+
 fn run_font_size(font_size: Pixels, run_ix: usize) -> Pixels {
     if run_ix % 2 == 1 {
         px(f32::from(font_size).next_up())
@@ -1273,11 +1489,36 @@ fn run_font_size(font_size: Pixels, run_ix: usize) -> Pixels {
     }
 }
 
-fn set_run_layout_key(key: &mut Vec<u8>, font_id: FontId, font_size: Pixels, text: &str) {
+fn set_run_layout_key(
+    key: &mut Vec<u8>,
+    font_id: FontId,
+    font_size: Pixels,
+    text: &str,
+    after_cut: bool,
+) {
     key.clear();
     key.extend_from_slice(&(font_id.0 as u64).to_le_bytes());
     key.extend_from_slice(&f32::from(font_size).to_bits().to_le_bytes());
+    if after_cut {
+        key.push(AFTER_CUT_KEY_MARK);
+    }
     key.extend_from_slice(text.as_bytes());
+}
+
+fn set_piece_key(
+    key: &mut Vec<u8>,
+    text: &str,
+    font_size: Pixels,
+    font_runs: &[FontRun],
+    piece: &LinePiece,
+) {
+    set_run_layout_key(
+        key,
+        font_runs[piece.run_ix].font_id,
+        run_font_size(font_size, piece.run_ix),
+        &text[piece.start..piece.end],
+        piece.after_cut,
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -1993,7 +2234,7 @@ mod tests {
                         let run_text = &text[run_start..run_start + run.len];
                         run_start += run.len;
                         let size = run_font_size(font_size, ix);
-                        set_run_layout_key(&mut key, run.font_id, size, run_text);
+                        set_run_layout_key(&mut key, run.font_id, size, run_text, false);
                         state.run_layouts.contains_key(key.as_slice())
                     })
                     .count();
@@ -2007,7 +2248,7 @@ mod tests {
             }
             counts.set(tally);
             let cached = state.layout_line(text, font_size, runs);
-            let whole = state.layout_whole_line(text, font_size, runs, false);
+            let whole = state.layout_whole_line(text, font_size, runs, None);
             assert_layouts_equal(&cached, &whole, &|| {
                 format!("line {line_ix}: {text:?} at {font_size:?} in runs {runs:?}")
             });
@@ -2296,7 +2537,7 @@ mod tests {
                             font_id,
                             len: text.len(),
                         }],
-                        false,
+                        None,
                     );
                     let mut x = 0.0f64;
                     let glyphs = layout
@@ -2346,6 +2587,197 @@ mod tests {
             start = end;
         }
         glyphs
+    }
+
+    #[test]
+    fn test_layout_line_from_cut_runs_matches_whole_line() {
+        let fonts = fonts_with_bundled();
+        let ids = prose_font_ids(&fonts);
+        let mut state = fonts.0.write();
+        let mut rng = XorShift(0x0123_4567_89ab_cdef);
+        let mut max_width_error = 0.0f64;
+        let mut check = |state: &mut super::AppleTextSystemState,
+                         text: &str,
+                         runs: &[FontRun],
+                         font_size: Pixels,
+                         name: &str| {
+            let layout = state.layout_line(text, font_size, runs);
+            let whole = state.layout_whole_line(text, font_size, runs, None);
+            assert_layouts_equal(&layout, &whole, &|| {
+                format!("{name} {font_size:?}: {text:?} in runs {runs:?}")
+            });
+            if let [run] = runs {
+                max_width_error = max_width_error.max(width_error(state, text, run, font_size));
+            }
+        };
+        for (font_ix, &(name, font_id)) in ids.iter().enumerate() {
+            for size in [9., 11., 13.5, 14., 16., 24., 32.] {
+                let font_size = px(size);
+                // A paragraph that grows by a word or a few at a time, as it streams in.
+                let mut text = String::new();
+                for _ in 0..16 {
+                    let words = 1 + rng.below(3);
+                    let more = prose_line(&mut rng, words);
+                    if text.len() + more.len() > MAX_RUN_LAYOUT_LINE_LEN {
+                        text.clear();
+                    }
+                    text.push_str(&more);
+                    let run = FontRun {
+                        font_id,
+                        len: text.len(),
+                    };
+                    check(&mut state, &text, &[run], font_size, name);
+                }
+                // Lines of words seen before, in one to four runs of this and other fonts.
+                for _ in 0..8 {
+                    let words = 4 + rng.below(60);
+                    let mut text = prose_line(&mut rng, words);
+                    text.truncate(MAX_RUN_LAYOUT_LINE_LEN);
+                    let mut boundaries = (0..rng.below(4))
+                        .map(|_| rng.below(text.len()))
+                        .filter(|&ix| ix > 0)
+                        .collect::<Vec<_>>();
+                    boundaries.sort_unstable();
+                    boundaries.dedup();
+                    boundaries.push(text.len());
+                    let mut start = 0;
+                    let runs = boundaries
+                        .iter()
+                        .map(|&end| {
+                            let len = end - start;
+                            start = end;
+                            let other = ids[(font_ix + 1 + rng.below(3)) % ids.len()].1;
+                            FontRun {
+                                font_id: if rng.below(2) == 0 { font_id } else { other },
+                                len,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    check(&mut state, &text, &runs, font_size, name);
+                }
+            }
+        }
+        let stats = state.stats;
+        assert!(stats.composed_cut_lines > 3000, "{stats:?}");
+        assert!(stats.width_fallbacks < 10, "{stats:?}");
+        assert!(max_width_error < 0.25, "{max_width_error}");
+    }
+
+    #[test]
+    fn test_layout_line_shapes_only_the_tail_of_streamed_prose() {
+        let fonts = fonts_with_bundled();
+        let words = [
+            "the", "layout", "cache", "keeps", "each", "word", "it", "has", "shaped,", "so",
+            "a", "paragraph", "that", "grows", "at", "its", "end", "shapes", "only", "what",
+            "is", "new.", "Today", "You", "Are", "To", "(see", "below)", "\"quoted\"", "1,234",
+            "AVATAR", "Yes,", "office", "affinity", "e.g.", "x+y=z", "->", "Water",
+        ];
+        for name in ["IBM Plex Sans", "Helvetica", "Times", ".SystemUIFont", "Lilex"] {
+            let font_id = fonts.font_id(&font(name)).unwrap();
+            let mut state = fonts.0.write();
+            let mut text = String::from("Streaming");
+            for step in 0..400 {
+                text.push(' ');
+                text.push_str(words[(step * 7 + step / 5) % words.len()]);
+                let runs = [FontRun {
+                    font_id,
+                    len: text.len(),
+                }];
+                let shapes = state.stats.core_text_lines;
+                let layout = state.layout_line(&text, px(15.), &runs);
+                let shapes = state.stats.core_text_lines - shapes;
+                let whole = state.layout_whole_line(&text, px(15.), &runs, None);
+                assert_layouts_equal(&layout, &whole, &|| format!("{name} step {step}: {text:?}"));
+                if step > 0 {
+                    assert!(shapes <= 1, "{name} step {step}: {shapes} lines shaped");
+                }
+            }
+            assert!(text.len() > 4 * MAX_RUN_LAYOUT_LINE_LEN);
+            assert!(state.stats.composed_cut_lines >= 390, "{name}: {:?}", state.stats);
+            assert_eq!(state.stats.width_fallbacks, 0, "{name}: {:?}", state.stats);
+            state.stats = Default::default();
+        }
+    }
+
+    #[test]
+    fn test_lowest_bit_exponent() {
+        use super::lowest_bit_exponent;
+        assert_eq!(lowest_bit_exponent(0.0), i32::MAX);
+        assert_eq!(lowest_bit_exponent(1.0), 0);
+        assert_eq!(lowest_bit_exponent(-6.0), 1);
+        assert_eq!(lowest_bit_exponent(15.0 * 1139.0 / 2048.0), -11);
+        assert_eq!(lowest_bit_exponent(f64::MIN_POSITIVE), -1022);
+        assert_eq!(lowest_bit_exponent(f64::from_bits(1)), -1074);
+        assert!(lowest_bit_exponent(0.1) < -50);
+    }
+
+    #[test]
+    fn test_layout_line_lays_out_long_lines_of_long_pieces_whole() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Menlo")).unwrap();
+        let mut state = fonts.0.write();
+        let minified = "a=[1,2,3].map(x=>x*2).filter(Boolean);".repeat(16);
+        for text in [
+            minified.clone(),
+            format!("{minified} {minified}"),
+            format!("short words then {minified}"),
+        ] {
+            let runs = [FontRun {
+                font_id,
+                len: text.len(),
+            }];
+            let cached = state.run_layouts.len();
+            let layout = state.layout_line(&text, px(13.), &runs);
+            assert_eq!(state.run_layouts.len(), cached, "{text}");
+            let whole = state.layout_whole_line(&text, px(13.), &runs, None);
+            assert_layouts_equal(&layout, &whole, &|| text.clone());
+        }
+        // The same line cut into short runs is laid out from them.
+        let text = minified;
+        let runs = text
+            .as_bytes()
+            .chunks(20)
+            .map(|chunk| FontRun {
+                font_id,
+                len: chunk.len(),
+            })
+            .collect::<Vec<_>>();
+        state.layout_line(&text, px(13.), &runs);
+        assert!(state.run_layouts.len() > 10);
+        let layout = state.layout_line(&text, px(13.), &runs);
+        let whole = state.layout_whole_line(&text, px(13.), &runs, None);
+        assert_layouts_equal(&layout, &whole, &|| text.clone());
+    }
+
+    /// How far CoreText's width of a run laid out alone is from the running sum of its
+    /// advances, as a fraction of the error that `compose_line` allows for it.
+    fn width_error(
+        state: &mut super::AppleTextSystemState,
+        text: &str,
+        run: &FontRun,
+        font_size: Pixels,
+    ) -> f64 {
+        let line = state.line_alone(text, run.font_id, font_size, false);
+        let (mut sum, mut magnitude, mut count) = (0.0f64, 0.0f64, 0);
+        for glyph_run in line.glyph_runs().iter() {
+            let mut advances =
+                vec![core_graphics::geometry::CGSize::new(0., 0.); glyph_run.glyph_count() as usize];
+            // SAFETY: `advances` has room for every glyph of the run.
+            unsafe {
+                super::CTRunGetAdvances(
+                    glyph_run.as_concrete_TypeRef(),
+                    core_foundation::base::CFRange::init(0, 0),
+                    advances.as_mut_ptr(),
+                );
+            }
+            for advance in advances {
+                sum += advance.width;
+                magnitude += advance.width.abs();
+                count += 1;
+            }
+        }
+        let error = 4.0 * (count + 1) as f64 * f64::EPSILON * magnitude;
+        (line.get_typographic_bounds().width - sum).abs() / error
     }
 
     /// The two ways a piece cut from a run can differ from the run, which the probe and
@@ -2408,8 +2840,6 @@ mod tests {
         ] {
             assert!(!run_layouts_compose(text, &runs(&[text.len()])), "{text:?}");
         }
-        let long = "a".repeat(MAX_RUN_LAYOUT_LINE_LEN + 1);
-        assert!(!run_layouts_compose(&long, &runs(&[long.len()])));
     }
 
     #[test]
