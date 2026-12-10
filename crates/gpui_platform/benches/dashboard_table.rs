@@ -207,6 +207,9 @@ enum Scenario {
     Refresh(usize),
     Hover(usize),
     Scroll(usize),
+    /// Mouse moves within one row: input dispatch and hit testing over the whole table
+    /// without a hover change, so without a frame.
+    MouseMove(usize),
 }
 
 impl fmt::Display for Scenario {
@@ -215,6 +218,7 @@ impl fmt::Display for Scenario {
             Scenario::Refresh(rows) => write!(formatter, "refresh-{rows}"),
             Scenario::Hover(rows) => write!(formatter, "hover-{rows}"),
             Scenario::Scroll(rows) => write!(formatter, "scroll-{rows}"),
+            Scenario::MouseMove(rows) => write!(formatter, "mouse-move-{rows}"),
         }
     }
 }
@@ -227,6 +231,7 @@ fn scenarios() -> Vec<Scenario> {
                 Scenario::Refresh(rows),
                 Scenario::Hover(rows),
                 Scenario::Scroll(rows),
+                Scenario::MouseMove(rows),
             ]
         })
         .collect()
@@ -298,7 +303,10 @@ fn digest_scene(benchmark: impl fmt::Display, step: usize, window: &Window) {
 fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
     let scenario = *scenario;
     let rows = match scenario {
-        Scenario::Refresh(rows) | Scenario::Hover(rows) | Scenario::Scroll(rows) => rows,
+        Scenario::Refresh(rows)
+        | Scenario::Hover(rows)
+        | Scenario::Scroll(rows)
+        | Scenario::MouseMove(rows) => rows,
     };
     cx.update(|cx: &mut App| {
         cx.text_system()
@@ -364,6 +372,32 @@ fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
                 cx,
             );
         }),
+        Scenario::MouseMove(_) => {
+            // Start inside the row so the first measured move changes no hover state either.
+            let row_top = HEADER_HEIGHT + ROW_HEIGHT * 2.;
+            let mouse_move = move |step: usize| {
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(
+                        px(400. + (step % 7) as f32 * 30.),
+                        px(row_top + 10. + (step % 3) as f32 * 10.),
+                    ),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                })
+            };
+            window.update(|window, cx| window.dispatch_event(mouse_move(0), cx));
+            cx.run_until_idle();
+            let renders_before_moves = window.update(|_, cx| table.read(cx).renders);
+            cx.bench_renderer(table.clone(), |_, window, cx| {
+                step += 1;
+                window.dispatch_event(mouse_move(step), cx);
+            });
+            let renders = window.update(|_, cx| table.read(cx).renders);
+            assert_eq!(
+                renders, renders_before_moves,
+                "{scenario}: moving within a row should not render the table"
+            );
+        }
     }
     let renders = window.update(|_, cx| table.read(cx).renders) - renders_before;
 
