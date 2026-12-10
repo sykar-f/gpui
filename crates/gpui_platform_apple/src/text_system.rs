@@ -47,7 +47,15 @@ use pathfinder_geometry::{
     vector::Vector2F,
 };
 use smallvec::SmallVec;
-use std::{borrow::Cow, char, convert::TryFrom, hash::BuildHasher as _, ptr::NonNull, sync::Arc};
+use std::{
+    borrow::Cow,
+    char,
+    convert::TryFrom,
+    hash::BuildHasher as _,
+    ops::Index,
+    ptr::NonNull,
+    sync::{Arc, OnceLock as FaceOnce},
+};
 
 #[cfg(target_os = "macos")]
 use {
@@ -77,14 +85,132 @@ struct TabParagraphStyle(CFType);
 unsafe impl Send for TabParagraphStyle {}
 unsafe impl Sync for TabParagraphStyle {}
 
+/// The faces of every family loaded, indexed by `FontId`.
+///
+/// Loading a family makes the face of each of its fonts that can be used, but applying the
+/// family's features and fallbacks to a face, which makes a second `CTFont`, waits until
+/// something first asks for the face. Most faces of a family are never used: the system
+/// font has twenty-nine, and text uses one or two.
+#[derive(Default)]
+struct Faces(Vec<Face>);
+
+struct Face {
+    /// The face with the features and fallbacks of the family applied.
+    prepared: FaceOnce<FontKitFont>,
+    /// What `prepared` is made from, until it is made.
+    pending: Mutex<Option<PendingFace>>,
+    has_color_glyphs: FaceOnce<bool>,
+}
+
+struct PendingFace {
+    font: FontKitFont,
+    features: FontFeatures,
+    fallbacks: Option<FontFallbacks>,
+}
+
+impl Face {
+    fn font(&self) -> &FontKitFont {
+        self.prepared.get_or_init(|| {
+            let PendingFace {
+                mut font,
+                features,
+                fallbacks,
+            } = self
+                .pending
+                .lock()
+                .take()
+                .expect("a face that is not prepared has what it is prepared from");
+            if let Err(error) =
+                apply_features_and_fallbacks(&mut font, &features, fallbacks.as_ref())
+            {
+                log::error!(
+                    "failed to apply features to font {:?}: {error}",
+                    font.full_name()
+                );
+            }
+            font
+        })
+    }
+
+    /// Calls `f` with the face before its features are applied if they are not yet. Neither
+    /// a face's properties nor its tables depend on its features.
+    fn with_font<R>(&self, f: impl FnOnce(&FontKitFont) -> R) -> R {
+        if let Some(font) = self.prepared.get() {
+            return f(font);
+        }
+        let pending = self.pending.lock();
+        match pending.as_ref() {
+            Some(pending) => f(&pending.font),
+            // Prepared by another thread while this one waited for the lock.
+            None => {
+                drop(pending);
+                f(self.font())
+            }
+        }
+    }
+}
+
+impl Faces {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Adds a face that needs no preparation.
+    fn push(&mut self, font: FontKitFont) {
+        let prepared = FaceOnce::new();
+        let _ = prepared.set(font);
+        self.0.push(Face {
+            prepared,
+            pending: Mutex::new(None),
+            has_color_glyphs: FaceOnce::new(),
+        });
+    }
+
+    /// Adds a face whose features and fallbacks are applied when it is first used.
+    fn push_pending(
+        &mut self,
+        font: FontKitFont,
+        features: &FontFeatures,
+        fallbacks: Option<&FontFallbacks>,
+    ) {
+        self.0.push(Face {
+            prepared: FaceOnce::new(),
+            pending: Mutex::new(Some(PendingFace {
+                font,
+                features: features.clone(),
+                fallbacks: fallbacks.cloned(),
+            })),
+            has_color_glyphs: FaceOnce::new(),
+        });
+    }
+
+    fn properties(&self, ix: usize) -> font_kit::properties::Properties {
+        self.0[ix].with_font(|font| font.properties())
+    }
+
+    fn has_color_glyphs(&self, ix: usize) -> bool {
+        let face = &self.0[ix];
+        *face
+            .has_color_glyphs
+            .get_or_init(|| face.with_font(has_color_glyphs))
+    }
+}
+
+impl Index<usize> for Faces {
+    type Output = FontKitFont;
+
+    fn index(&self, ix: usize) -> &FontKitFont {
+        self.0[ix].font()
+    }
+}
+
 struct AppleTextSystemState {
     memory_source: MemSource,
     system_source: SystemSource,
-    fonts: Vec<FontKitFont>,
+    fonts: Faces,
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
-    has_color_glyphs: Vec<bool>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
     /// keeps the fonts it sets instead of making a fresh one for each run of each line.
@@ -109,6 +235,9 @@ struct AppleTextSystemState {
     line_pieces: Vec<LinePiece>,
     #[cfg(test)]
     stats: LayoutStats,
+    /// Makes `load_family` prepare every face as it did before faces were prepared lazily.
+    #[cfg(test)]
+    eager_faces: bool,
 }
 
 /// What `layout_line` did, for tests.
@@ -270,11 +399,10 @@ impl AppleTextSystem {
         Self(RwLock::new(AppleTextSystemState {
             memory_source: MemSource::empty(),
             system_source: SystemSource::new(),
-            fonts: Vec::new(),
+            fonts: Faces::default(),
             font_selections: FxHashMap::default(),
             font_ids_by_postscript_name: FxHashMap::default(),
             font_ids_by_font_key: FxHashMap::default(),
-            has_color_glyphs: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
             raster_fonts: Mutex::new(FxHashMap::default()),
@@ -287,6 +415,8 @@ impl AppleTextSystem {
             line_pieces: Vec::new(),
             #[cfg(test)]
             stats: LayoutStats::default(),
+            #[cfg(test)]
+            eager_faces: false,
         }))
     }
 }
@@ -358,7 +488,7 @@ impl PlatformTextSystem for AppleTextSystem {
 
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
+                .map(|font_id| lock.fonts.properties(font_id.0))
                 .collect::<SmallVec<[_; 4]>>();
 
             let ix = font_kit::matching::find_best_match(
@@ -484,6 +614,10 @@ impl AppleTextSystemState {
         features: &FontFeatures,
         fallbacks: Option<&FontFallbacks>,
     ) -> Result<SmallVec<[FontId; 4]>> {
+        #[cfg(test)]
+        if self.eager_faces {
+            return self.load_family_eager(name, features, fallbacks);
+        }
         let name = gpui::font_name_with_fallbacks(name, ".AppleSystemUIFont");
 
         let mut font_ids = SmallVec::new();
@@ -493,9 +627,10 @@ impl AppleTextSystemState {
             .select_family_by_name(name)
             .or_else(|_| self.system_source.select_family_by_name(name))?;
         for font in family.fonts() {
-            let mut font = font.load()?;
-
-            apply_features_and_fallbacks(&mut font, features, fallbacks)?;
+            // The features and fallbacks are applied when the face is first used. Everything
+            // checked here is the same before and after: the 'm' glyph, the traits and the
+            // PostScript name.
+            let font = font.load()?;
             // This block contains a precautionary fix to guard against loading fonts
             // that might cause panics due to `.unwrap()`s up the chain.
             {
@@ -580,8 +715,7 @@ impl AppleTextSystemState {
             font_ids.push(font_id);
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
-            self.has_color_glyphs.push(has_color_glyphs(&font));
-            self.fonts.push(font);
+            self.fonts.push_pending(font, features, fallbacks);
         }
         Ok(font_ids)
     }
@@ -606,17 +740,13 @@ impl AppleTextSystemState {
                 .insert(postscript_name, font_id);
             let font =
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
-            self.has_color_glyphs.push(has_color_glyphs(&font));
             self.fonts.push(font);
             font_id
         }
     }
 
     fn is_emoji(&self, font_id: FontId) -> bool {
-        self.has_color_glyphs
-            .get(font_id.0)
-            .copied()
-            .unwrap_or(false)
+        font_id.0 < self.fonts.len() && self.fonts.has_color_glyphs(font_id.0)
     }
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -1902,8 +2032,12 @@ mod tests {
         kCGImageAlphaOnly, kCGImageAlphaPremultipliedLast, run_font_size, run_layouts_compose,
         set_run_layout_key,
     };
+    use super::{
+        FxHashSet, SmallVec, apply_features_and_fallbacks, kCTFontSlantTrait, kCTFontSymbolicTrait,
+        kCTFontWeightTrait, kCTFontWidthTrait,
+    };
     use crate::AppleTextSystem;
-    use core_foundation::base::TCFType;
+    use core_foundation::{base::TCFType, number::CFNumber};
     use gpui::{
         FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, LineLayout, Pixels,
         PlatformTextSystem, font, px, swap_rgba_pa_to_bgra,
@@ -3658,5 +3792,278 @@ mod tests {
             state.rasterize_glyph(&params, bounds).unwrap();
             assert!(state.raster_fonts.lock().len() <= MAX_SIZED_FONTS);
         }
+    }
+
+    impl AppleTextSystemState {
+        /// `load_family` as it was before faces were prepared lazily: every face has its
+        /// features applied before the checks that decide which faces are kept.
+        pub(super) fn load_family_eager(
+            &mut self,
+            name: &str,
+            features: &FontFeatures,
+            fallbacks: Option<&FontFallbacks>,
+        ) -> Result<SmallVec<[FontId; 4]>> {
+            let name = gpui::font_name_with_fallbacks(name, ".AppleSystemUIFont");
+
+            let mut font_ids = SmallVec::new();
+            let mut postscript_names_seen = FxHashSet::default();
+            let family = self
+                .memory_source
+                .select_family_by_name(name)
+                .or_else(|_| self.system_source.select_family_by_name(name))?;
+            for font in family.fonts() {
+                let mut font = font.load()?;
+
+                apply_features_and_fallbacks(&mut font, features, fallbacks)?;
+                // This block contains a precautionary fix to guard against loading fonts
+                // that might cause panics due to `.unwrap()`s up the chain.
+                {
+                    // We use the 'm' character for text measurements in various spots
+                    // (e.g., the editor). However, at time of writing some of those usages
+                    // will panic if the font has no 'm' glyph.
+                    //
+                    // Therefore, we check up front that the font has the necessary glyph.
+                    let has_m_glyph = font.glyph_for_char('m').is_some();
+
+                    // HACK: The 'Segoe Fluent Icons' font does not have an 'm' glyph,
+                    // but we need to be able to load it for rendering Windows icons in
+                    // the Storybook (on macOS).
+                    let is_segoe_fluent_icons = font.full_name() == "Segoe Fluent Icons";
+
+                    if !has_m_glyph && !is_segoe_fluent_icons {
+                        // I spent far too long trying to track down why a font missing the 'm'
+                        // character wasn't loading. This log statement will hopefully save
+                        // someone else from suffering the same fate.
+                        log::warn!(
+                            "font '{}' has no 'm' character and was not loaded",
+                            font.full_name()
+                        );
+                        continue;
+                    }
+                }
+
+                // We've seen a number of panics in production caused by calling font.properties()
+                // which unwraps a downcast to CFNumber. This is an attempt to avoid the panic,
+                // and to try and identify the incalcitrant font.
+                let traits = font.native_font().all_traits();
+                if unsafe {
+                    !(traits
+                        .get(kCTFontSymbolicTrait)
+                        .downcast::<CFNumber>()
+                        .is_some()
+                        && traits
+                            .get(kCTFontWidthTrait)
+                            .downcast::<CFNumber>()
+                            .is_some()
+                        && traits
+                            .get(kCTFontWeightTrait)
+                            .downcast::<CFNumber>()
+                            .is_some()
+                        && traits
+                            .get(kCTFontSlantTrait)
+                            .downcast::<CFNumber>()
+                            .is_some())
+                } {
+                    log::error!(
+                        "Failed to read traits for font {:?} (PostScript name {:?})",
+                        font.full_name(),
+                        font.postscript_name(),
+                    );
+                    continue;
+                }
+
+                let Some(postscript_name) = font.postscript_name() else {
+                    log::warn!(
+                        "font {:?} in family {:?} has no PostScript name; skipping",
+                        font.full_name(),
+                        name,
+                    );
+                    continue;
+                };
+                // Dedup is scoped to this single `load_family` call (issue #55472).
+                // The same family can be reloaded later under a different `FontKey`
+                // (different features/fallbacks); a global check against
+                // `font_ids_by_postscript_name` would skip every already-registered
+                // font and leave the second call's `font_ids` empty.
+                if !postscript_names_seen.insert(postscript_name.clone()) {
+                    log::warn!(
+                        "skipping duplicate font {:?} with PostScript name {:?} \
+                     in family {:?}",
+                        font.full_name(),
+                        postscript_name,
+                        name,
+                    );
+                    continue;
+                }
+                let font_id = FontId(self.fonts.len());
+                font_ids.push(font_id);
+                self.font_ids_by_postscript_name
+                    .insert(postscript_name, font_id);
+                self.fonts.push(font);
+            }
+            Ok(font_ids)
+        }
+    }
+
+    fn prepared_faces(fonts: &AppleTextSystem) -> usize {
+        fonts
+            .0
+            .read()
+            .fonts
+            .0
+            .iter()
+            .filter(|face| face.prepared.get().is_some())
+            .count()
+    }
+
+    /// The resolved font's identity: PostScript name, metrics, properties and the
+    /// descriptor with the features and fallbacks applied to it.
+    fn describe_font(fonts: &AppleTextSystem, font_id: FontId) -> String {
+        let state = fonts.0.read();
+        let face = &state.fonts[font_id.0];
+        let description = format!(
+            "{font_id:?} {:?} {:?} {:?} {:?} {}",
+            face.postscript_name(),
+            fonts.font_metrics(font_id),
+            face.properties(),
+            face.native_font().copy_descriptor(),
+            state.is_emoji(font_id),
+        );
+        // Drop the descriptor's address, which differs between two loads of the same font.
+        let mut without_addresses = String::new();
+        let mut rest = description.as_str();
+        while let Some(start) = rest.find("0x") {
+            without_addresses.push_str(&rest[..start]);
+            rest = rest[start + 2..].trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        }
+        without_addresses.push_str(rest);
+        without_addresses
+    }
+
+    fn resolution_families(fonts: &AppleTextSystem) -> Vec<String> {
+        let mut families: Vec<String> = [
+            ".SystemUIFont",
+            "Helvetica Neue",
+            "Helvetica",
+            "Menlo",
+            "Courier New",
+            "Times New Roman",
+            "Avenir Next",
+            "Apple Color Emoji",
+            "Lilex",
+            "IBM Plex Sans",
+            "GpuiTestColor",
+            "Not An Installed Family",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut installed = fonts.all_font_names();
+        installed.sort();
+        installed.dedup();
+        let stride = (installed.len() / 40).max(1);
+        families.extend(installed.into_iter().step_by(stride));
+        families
+    }
+
+    #[test]
+    fn test_lazy_faces_resolve_the_fonts_eager_faces_do() {
+        let lazy = fonts_with_raster_fonts();
+        let eager = fonts_with_raster_fonts();
+        eager.0.write().eager_faces = true;
+        let with_features = FontFeatures(Arc::new(vec![("ss01".into(), 1), ("calt".into(), 0)]));
+        let feature_sets = [FontFeatures::default(), with_features];
+        let fallback_sets = [
+            None,
+            Some(FontFallbacks::from_fonts(vec!["Menlo".to_string()])),
+        ];
+        let mut resolved = 0;
+        for family in resolution_families(&lazy) {
+            for features in &feature_sets {
+                for fallbacks in &fallback_sets {
+                    for weight in [100., 300., 400., 500., 600., 700., 900.] {
+                        for style in [
+                            gpui::FontStyle::Normal,
+                            gpui::FontStyle::Italic,
+                            gpui::FontStyle::Oblique,
+                        ] {
+                            let mut requested = font(family.clone());
+                            requested.features = features.clone();
+                            requested.fallbacks = fallbacks.clone();
+                            requested.weight = gpui::FontWeight(weight);
+                            requested.style = style;
+                            match (lazy.font_id(&requested), eager.font_id(&requested)) {
+                                (Ok(lazy_id), Ok(eager_id)) => {
+                                    assert_eq!(
+                                        describe_font(&lazy, lazy_id),
+                                        describe_font(&eager, eager_id),
+                                        "{requested:?}"
+                                    );
+                                    resolved += 1;
+                                }
+                                (Err(_), Err(_)) => {}
+                                (lazy_result, eager_result) => panic!(
+                                    "{requested:?}: lazy {lazy_result:?}, eager {eager_result:?}"
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(resolved > 1000, "{resolved}");
+        // The same faces were kept in the same order, whether or not they were prepared.
+        let (lazy_state, eager_state) = (lazy.0.read(), eager.0.read());
+        assert_eq!(lazy_state.fonts.len(), eager_state.fonts.len());
+        for ix in 0..lazy_state.fonts.len() {
+            assert_eq!(
+                lazy_state.fonts[ix].postscript_name(),
+                eager_state.fonts[ix].postscript_name()
+            );
+        }
+        assert_eq!(
+            lazy_state.font_ids_by_postscript_name.len(),
+            eager_state.font_ids_by_postscript_name.len()
+        );
+    }
+
+    #[test]
+    fn test_loading_a_family_prepares_only_the_faces_used() {
+        let fonts = fonts_with_raster_fonts();
+        let mut requested = font("Helvetica Neue");
+        requested.features = FontFeatures(Arc::new(vec![("ss01".into(), 1)]));
+        let before = prepared_faces(&fonts);
+        let regular = fonts.font_id(&requested).unwrap();
+        let loaded = fonts.0.read().fonts.len();
+        assert!(loaded > 4, "{loaded}");
+        // Choosing the face prepares it; the rest of the family waits.
+        let _ = fonts.font_metrics(regular);
+        assert_eq!(prepared_faces(&fonts), before + 1);
+        requested.weight = gpui::FontWeight::BOLD;
+        let bold = fonts.font_id(&requested).unwrap();
+        assert_ne!(regular, bold);
+        let _ = fonts.font_metrics(bold);
+        assert_eq!(prepared_faces(&fonts), before + 2);
+
+        // A font found by shaping resolves to the face the family loaded, prepared or not.
+        let postscript_name = {
+            let state = fonts.0.read();
+            let unused = (0..state.fonts.len())
+                .find(|&ix| state.fonts.0[ix].prepared.get().is_none())
+                .expect("a face that is not prepared");
+            state.fonts.0[unused]
+                .with_font(|font| font.postscript_name())
+                .unwrap()
+        };
+        let unused_id = {
+            let mut state = fonts.0.write();
+            let ct_font = core_text::font::new_from_name(&postscript_name, 12.).unwrap();
+            state.id_for_native_font(ct_font)
+        };
+        assert_eq!(
+            fonts.0.read().fonts[unused_id.0].postscript_name().unwrap(),
+            postscript_name
+        );
+        assert_eq!(fonts.0.read().fonts.len(), loaded);
     }
 }

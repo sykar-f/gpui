@@ -55,6 +55,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 - gpui: `Keymap` looks bindings up by the first keystroke of their sequence instead of visiting every binding on each key press, so resolving a key no longer costs time proportional to the size of the keymap (about 3000 bindings: a key matching nothing takes 0.4% of the instructions, one with bindings about a tenth). Results and their order are unchanged.
 - gpui: Cloning a `KeyContext` no longer copies its entries: clones share them until one is changed, which makes resolving a key press (it clones the contexts on the path to the focused element, and again for keystroke observers) 17 to 34% cheaper once the lookup itself is fast.
+- gpui_platform_apple: Loading a font family, as when text is first drawn in the system font, applies its OpenType features and fallbacks to a face only when the face is first used instead of to all of its faces (twenty-nine for the system font), about half the instructions. Which face a request resolves to is unchanged.
+
 - gpui_platform_apple: Rasterizing an emoji that is not in the atlas yet converts its pixels to BGRA a word at a time instead of one at a time.
 
 - gpui_platform_apple: Rasterizing a glyph that is not in the atlas yet takes about a third fewer instructions: the sized `CTFont` it draws with is kept for the next glyph of the same font and size instead of being made again.
