@@ -7,7 +7,7 @@ use crate::{
 use derive_more::{Deref, DerefMut};
 use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
-use std::{ops::Range, sync::Arc};
+use std::{collections::hash_map::Entry, ops::Range, sync::Arc};
 
 /// Pre-computed glyph data for efficient painting without per-glyph cache lookups.
 ///
@@ -948,10 +948,12 @@ const MAX_SPARE_GLYPHS: usize = 16_384;
 ///
 /// The cached tiles are the ones the window's glyph cache holds, and they are dropped with them,
 /// when the atlas loses glyphs or the scale factor changes.
+///
+/// Lines stay where they are in the map while they are painted frame after frame: an entry is
+/// large, and moving it from one frame's map to the next cost more than looking it up.
 #[derive(Default)]
 pub(crate) struct LineGlyphCache {
-    current_frame: FxHashMap<LineGlyphsKey, LineGlyphs>,
-    previous_frame: FxHashMap<LineGlyphsKey, LineGlyphs>,
+    lines: FxHashMap<LineGlyphsKey, LineGlyphs>,
     spare_glyph_lists: Vec<Vec<LineGlyph>>,
     spare_glyphs: usize,
 }
@@ -959,37 +961,37 @@ pub(crate) struct LineGlyphCache {
 impl LineGlyphCache {
     /// Forgets the lines that weren't painted in the frame that ends.
     pub(crate) fn finish_frame(&mut self) {
-        for (_, lines) in self.previous_frame.drain() {
-            let mut glyphs = lines.glyphs;
-            if glyphs.capacity() > 0 && self.spare_glyphs + glyphs.capacity() <= MAX_SPARE_GLYPHS {
-                glyphs.clear();
-                self.spare_glyphs += glyphs.capacity();
-                self.spare_glyph_lists.push(glyphs);
+        let spare_glyph_lists = &mut self.spare_glyph_lists;
+        let spare_glyphs = &mut self.spare_glyphs;
+        self.lines.retain(|_, lines| {
+            if std::mem::take(&mut lines.painted) {
+                return true;
             }
-        }
-        std::mem::swap(&mut self.current_frame, &mut self.previous_frame);
+            let mut glyphs = std::mem::take(&mut lines.glyphs);
+            if glyphs.capacity() > 0 && *spare_glyphs + glyphs.capacity() <= MAX_SPARE_GLYPHS {
+                glyphs.clear();
+                *spare_glyphs += glyphs.capacity();
+                spare_glyph_lists.push(glyphs);
+            }
+            false
+        });
     }
 
     /// Forgets every line, along with the atlas tiles it holds.
     pub(crate) fn clear(&mut self) {
-        self.current_frame.clear();
-        self.previous_frame.clear();
-    }
-
-    fn spare_glyph_list(&mut self) -> Vec<LineGlyph> {
-        let glyphs = self.spare_glyph_lists.pop().unwrap_or_default();
-        self.spare_glyphs -= glyphs.capacity();
-        glyphs
+        self.lines.clear();
     }
 
     /// The lines that hold placed glyphs.
     #[cfg(test)]
     pub(crate) fn placed_lines(&self) -> usize {
-        self.current_frame
-            .values()
-            .chain(self.previous_frame.values())
-            .filter(|lines| lines.placed)
-            .count()
+        self.lines.values().filter(|lines| lines.placed).count()
+    }
+
+    /// The lines kept, placed or only noted.
+    #[cfg(test)]
+    pub(crate) fn kept_lines(&self) -> usize {
+        self.lines.len()
     }
 }
 
@@ -1017,6 +1019,9 @@ struct LineGlyphs {
     /// Whether `glyphs` holds the line's glyphs. Until then, the line was only seen once and
     /// nothing else is set.
     placed: bool,
+    /// Whether the line was painted in the frame being drawn. Lines that weren't are forgotten
+    /// when it ends.
+    painted: bool,
     glyphs: Vec<LineGlyph>,
 }
 
@@ -1253,49 +1258,48 @@ fn paint_line_from_cache(
         },
         scale_factor: context.scale_factor().to_bits(),
     };
-    let cache = &mut window.line_glyph_cache;
-    let lines = cache
-        .current_frame
-        .remove(&key)
-        .or_else(|| cache.previous_frame.remove(&key));
-    let (lines, result) = match lines {
-        Some(mut lines) => {
-            if !(lines.placed
-                && lines.matches(decoration_runs, wrap_boundaries, window, &mut context))
-            {
-                if lines.glyphs.capacity() == 0 {
-                    lines.glyphs = window.line_glyph_cache.spare_glyph_list();
-                }
-                lines.note(decoration_runs, wrap_boundaries, window, &mut context);
-                lines.place(
-                    origin.x,
-                    align,
-                    align_width,
-                    decoration_runs,
-                    wrap_boundaries,
-                    window,
-                    &mut context,
-                );
-            }
-            let result = lines.paint(origin.y, line_height, window, &context);
-            (lines, Some(result))
-        }
+    // The cache is taken out of the window while one of its lines is painted, which only calls
+    // into the window to place and paint glyphs.
+    let mut cache = std::mem::take(&mut window.line_glyph_cache);
+    let lines = match cache.lines.entry(key) {
+        Entry::Occupied(entry) => entry.into_mut(),
         // Seen for the first time: only noted.
-        None => (
-            LineGlyphs {
+        Entry::Vacant(entry) => {
+            entry.insert(LineGlyphs {
                 layout: layout.clone(),
                 wrap_boundaries: SmallVec::new(),
                 decoration_runs: SmallVec::new(),
                 subpixel_rendering: SmallVec::new(),
                 dilations: SmallVec::new(),
                 placed: false,
+                painted: true,
                 glyphs: Vec::new(),
-            },
-            None,
-        ),
+            });
+            window.line_glyph_cache = cache;
+            return None;
+        }
     };
-    window.line_glyph_cache.current_frame.insert(key, lines);
-    result
+    lines.painted = true;
+    if !(lines.placed && lines.matches(decoration_runs, wrap_boundaries, window, &mut context)) {
+        if lines.glyphs.capacity() == 0 {
+            let glyphs = cache.spare_glyph_lists.pop().unwrap_or_default();
+            cache.spare_glyphs -= glyphs.capacity();
+            lines.glyphs = glyphs;
+        }
+        lines.note(decoration_runs, wrap_boundaries, window, &mut context);
+        lines.place(
+            origin.x,
+            align,
+            align_width,
+            decoration_runs,
+            wrap_boundaries,
+            window,
+            &mut context,
+        );
+    }
+    let result = lines.paint(origin.y, line_height, window, &context);
+    window.line_glyph_cache = cache;
+    Some(result)
 }
 
 fn paint_line_background(
@@ -2142,6 +2146,64 @@ mod tests {
         }
         assert!(painted_frames.borrow().contains(&3));
         crate::platform::SUBPIXEL_RENDERING_SUPPORTED.set(false);
+        cx.quit();
+    }
+
+    #[test]
+    fn test_line_glyph_cache_keeps_the_lines_painted_in_the_last_frame() {
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(GlyphParamsTextSystem),
+        );
+        let line = ShapedLine {
+            layout: varied_glyph_layout(),
+            text: SharedString::new("abcdefghijklmn"),
+            decoration_runs: SmallVec::new(),
+        };
+        let paints = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let paints = paints.clone();
+            move |_, _| {
+                UnderlineHandlerTestView(Rc::new(move |window, cx| {
+                    for paint_ix in 0..paints.get() {
+                        let origin = point(px(0.), px(20. * paint_ix as f32));
+                        line.paint(origin, px(18.), TextAlign::Left, None, window, cx)
+                            .unwrap();
+                    }
+                }))
+            }
+        });
+        // How many times the frame paints the line, then the lines kept and placed after it.
+        for (frame, (painted, kept, placed)) in [
+            // Noted, then placed on its second paint in a row, and kept while it is painted.
+            (1, 1, 0),
+            (1, 1, 1),
+            (1, 1, 1),
+            // Forgotten in the first frame that doesn't paint it.
+            (0, 0, 0),
+            (1, 1, 0),
+            // Placed on its second paint in the frame.
+            (0, 0, 0),
+            (2, 1, 1),
+            (3, 1, 1),
+            (0, 0, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            paints.set(painted);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let cache = &window.line_glyph_cache;
+                assert_eq!(
+                    (cache.kept_lines(), cache.placed_lines()),
+                    (kept, placed),
+                    "frame {frame}"
+                );
+            })
+            .unwrap();
+        }
         cx.quit();
     }
 
