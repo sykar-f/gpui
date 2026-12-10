@@ -5,7 +5,7 @@ pub use binding::*;
 pub use context::*;
 
 use crate::{Action, AsKeystroke, Keystroke, Unbind, is_no_action, is_unbind};
-use gpui_util::collections::{FxHashSet, TypeIdHashMap};
+use gpui_util::collections::{FxHashMap, FxHashSet, TypeIdHashMap};
 use smallvec::SmallVec;
 
 /// An opaque identifier of which version of the keymap is currently active.
@@ -19,6 +19,15 @@ pub struct Keymap {
     bindings: Vec<KeyBinding>,
     binding_indices_by_action_id: TypeIdHashMap<SmallVec<[usize; 3]>>,
     disabled_binding_indices: Vec<usize>,
+    /// Indices of the bindings whose first keystroke has a given `key`, in ascending order. A
+    /// typed keystroke can only match a binding whose first keystroke has its `key` or its
+    /// `key_char` as `key` (see `Keystroke::should_match`), so lookups only visit those lists.
+    /// Bindings without keystrokes are not indexed: they match no non-empty input.
+    binding_indices_by_first_key: FxHashMap<String, SmallVec<[usize; 4]>>,
+    /// Makes lookups visit every binding, as they did before the index existed, so tests can
+    /// compare both implementations.
+    #[cfg(test)]
+    force_linear_scan: std::sync::atomic::AtomicBool,
     version: KeymapVersion,
 }
 
@@ -71,6 +80,12 @@ impl Keymap {
                     .or_default()
                     .push(self.bindings.len());
             }
+            if let Some(first) = binding.keystrokes.first() {
+                self.binding_indices_by_first_key
+                    .entry(first.as_keystroke().key.clone())
+                    .or_default()
+                    .push(self.bindings.len());
+            }
             self.bindings.push(binding);
         }
 
@@ -82,6 +97,7 @@ impl Keymap {
         self.bindings.clear();
         self.binding_indices_by_action_id.clear();
         self.disabled_binding_indices.clear();
+        self.binding_indices_by_first_key.clear();
         self.version.0 += 1;
     }
 
@@ -133,11 +149,58 @@ impl Keymap {
         })
     }
 
+    /// Returns, in reverse keymap order, every binding that `Keystroke::should_match` could accept
+    /// for the first keystroke of `input`, with its keymap index. This is a superset of the
+    /// bindings that match `input`, found without visiting the whole keymap. Empty input is
+    /// matched by every binding as a prefix, so it falls back to all of them.
+    fn candidate_bindings(
+        &self,
+        input: &[impl AsKeystroke],
+    ) -> SmallVec<[(usize, &KeyBinding); 8]> {
+        #[cfg(test)]
+        let linear = self
+            .force_linear_scan
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let linear = false;
+        let Some(first) = input.first().filter(|_| !linear) else {
+            return self.bindings().enumerate().rev().collect();
+        };
+        let first = first.as_keystroke();
+        let by_key = self
+            .binding_indices_by_first_key
+            .get(first.key.as_str())
+            .map_or(&[] as &[usize], SmallVec::as_slice);
+        // The typed character can stand in for the key, see `Keystroke::should_match`.
+        let by_key_char = first
+            .key_char
+            .as_ref()
+            .filter(|key_char| **key_char != first.key)
+            .and_then(|key_char| self.binding_indices_by_first_key.get(key_char.as_str()))
+            .map_or(&[] as &[usize], SmallVec::as_slice);
+
+        let mut indices = SmallVec::<[usize; 8]>::with_capacity(by_key.len() + by_key_char.len());
+        if by_key_char.is_empty() {
+            indices.extend_from_slice(by_key);
+        } else {
+            // Both lists are ascending and disjoint, since a binding has one first key.
+            indices.extend_from_slice(by_key);
+            indices.extend_from_slice(by_key_char);
+            indices.sort_unstable();
+        }
+        indices
+            .into_iter()
+            .rev()
+            .map(|ix| (ix, &self.bindings[ix]))
+            .collect()
+    }
+
     /// Returns all bindings that might match the input without checking context. The bindings
     /// returned in precedence order (reverse of the order they were added to the keymap).
     pub fn all_bindings_for_input(&self, input: &[Keystroke]) -> Vec<KeyBinding> {
-        self.bindings()
-            .rev()
+        self.candidate_bindings(input)
+            .into_iter()
+            .map(|(_, binding)| binding)
             .filter(|binding| {
                 binding
                     .match_keystrokes(input)
@@ -167,11 +230,8 @@ impl Keymap {
         input: &[impl AsKeystroke],
         context_stack: &[KeyContext],
     ) -> (SmallVec<[KeyBinding; 1]>, bool) {
-        let (bindings, pending) = self.resolve_bindings_for_input(
-            input,
-            context_stack,
-            self.bindings().enumerate().rev(),
-        );
+        let (bindings, pending) =
+            self.resolve_bindings_for_input(input, context_stack, self.candidate_bindings(input));
         (
             bindings
                 .into_iter()
@@ -186,9 +246,9 @@ impl Keymap {
     ///
     /// `keymap_bindings` must be in reverse keymap order and include every binding that could
     /// match `input`. For example, leaving out a `null` binding would make the binding it disables
-    /// look like it wins. `bindings_for_input` passes the whole keymap, which always meets this but
-    /// goes through every binding on every call. Passing a pre-filtered list is cheaper when
-    /// resolving many inputs against it.
+    /// look like it wins. `bindings_for_input` passes the bindings whose first keystroke can match
+    /// the input, found through an index. Passing a pre-filtered list is cheaper when resolving
+    /// many inputs against it.
     fn resolve_bindings_for_input<'a>(
         &self,
         input: &[impl AsKeystroke],
@@ -289,9 +349,8 @@ impl Keymap {
     ) -> Vec<KeyBinding> {
         // Keeps `null` and `Unbind` bindings, which can disable candidates.
         let bindings_extending_input = self
-            .bindings()
-            .enumerate()
-            .rev()
+            .candidate_bindings(input)
+            .into_iter()
             .filter(|(_, binding)| {
                 binding
                     .match_keystrokes(input)
@@ -341,7 +400,8 @@ impl Keymap {
 mod tests {
     use super::*;
     use crate as gpui;
-    use gpui::{NoAction, Unbind};
+    use gpui::{KeybindingKeystroke, Modifiers, NoAction, Unbind};
+    use std::rc::Rc;
 
     actions!(
         test_only,
@@ -1122,6 +1182,149 @@ mod tests {
         ];
         let (dispatched, _) = keymap.bindings_for_input(&typed_then_a, &[]);
         assert!(dispatched.is_empty());
+    }
+
+    /// Everything the lookups return for one input, in a comparable form.
+    fn lookup_signature(
+        keymap: &Keymap,
+        input: &[Keystroke],
+        context_stack: &[KeyContext],
+    ) -> String {
+        fn describe(bindings: &[KeyBinding]) -> String {
+            bindings
+                .iter()
+                .map(|binding| format!("{binding:?}/{:?}", binding.meta()))
+                .collect::<Vec<_>>()
+                .join(";")
+        }
+        let (bindings, pending) = keymap.bindings_for_input(input, context_stack);
+        format!(
+            "{} pending={pending} all=[{}] next=[{}]",
+            describe(&bindings),
+            describe(&keymap.all_bindings_for_input(input)),
+            describe(&keymap.possible_next_bindings_for_input(input, context_stack)),
+        )
+    }
+
+    #[test]
+    fn test_indexed_lookup_matches_linear_scan() {
+        use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+        use std::sync::atomic::Ordering;
+
+        const KEYS: &[&str] = &["a", "b", "c", "\u{df}", "enter"];
+        const PREDICATES: &[&str] = &[
+            "pane",
+            "editor",
+            "editor && mode == full",
+            "pane > editor",
+            "!editor",
+            "pane || terminal",
+        ];
+        const CONTEXTS: &[&str] = &["pane", "editor", "editor mode=full", "terminal", "dock"];
+
+        fn random_modifiers(rng: &mut StdRng) -> Modifiers {
+            Modifiers {
+                control: rng.random_bool(0.3),
+                alt: rng.random_bool(0.3),
+                shift: rng.random_bool(0.2),
+                platform: rng.random_bool(0.2),
+                function: false,
+            }
+        }
+
+        fn random_binding(rng: &mut StdRng) -> KeyBinding {
+            let keystrokes = (0..rng.random_range(1..=3))
+                .map(|_| {
+                    KeybindingKeystroke::from_keystroke(Keystroke {
+                        modifiers: random_modifiers(rng),
+                        key: KEYS[rng.random_range(0..KEYS.len())].to_string(),
+                        key_char: None,
+                    })
+                })
+                .collect();
+            let action: Box<dyn Action> = match rng.random_range(0..6) {
+                0 => Box::new(ActionAlpha {}),
+                1 => Box::new(ActionBeta {}),
+                2 => Box::new(ActionGamma {}),
+                3 => Box::new(NoAction {}),
+                4 => Box::new(Unbind("test_only::ActionAlpha".into())),
+                _ => Box::new(Unbind("test_only::ActionBeta".into())),
+            };
+            let context_predicate = rng.random_bool(0.7).then(|| {
+                let source = PREDICATES[rng.random_range(0..PREDICATES.len())];
+                Rc::new(KeyBindingContextPredicate::parse(source).unwrap())
+            });
+            KeyBinding {
+                action,
+                keystrokes,
+                context_predicate,
+                meta: rng
+                    .random_bool(0.5)
+                    .then(|| KeyBindingMetaIndex(rng.random_range(0..3))),
+                action_input: None,
+            }
+        }
+
+        fn random_keystroke(rng: &mut StdRng) -> Keystroke {
+            let key = KEYS[rng.random_range(0..KEYS.len())].to_string();
+            let key_char = match rng.random_range(0..3) {
+                0 => None,
+                1 => Some(key.clone()),
+                _ => Some(KEYS[rng.random_range(0..KEYS.len())].to_string()),
+            };
+            Keystroke {
+                modifiers: random_modifiers(rng),
+                key,
+                key_char,
+            }
+        }
+
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut keymap = Keymap::default();
+            // Keymaps are built in several batches, and sometimes cleared and rebuilt.
+            for _ in 0..rng.random_range(1..=3) {
+                if rng.random_bool(0.2) {
+                    keymap.clear();
+                }
+                let count = rng.random_range(0..40);
+                keymap.add_bindings((0..count).map(|_| random_binding(&mut rng)));
+            }
+
+            for _ in 0..40 {
+                let input = (0..rng.random_range(0..=3))
+                    .map(|_| random_keystroke(&mut rng))
+                    .collect::<Vec<_>>();
+                let context_stack = (0..rng.random_range(0..=3))
+                    .map(|_| {
+                        KeyContext::parse(CONTEXTS[rng.random_range(0..CONTEXTS.len())]).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+
+                keymap.force_linear_scan.store(false, Ordering::Relaxed);
+                let indexed = lookup_signature(&keymap, &input, &context_stack);
+                keymap.force_linear_scan.store(true, Ordering::Relaxed);
+                let linear = lookup_signature(&keymap, &input, &context_stack);
+                assert_eq!(indexed, linear, "seed {seed}, input {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_index_follows_clear_and_later_bindings() {
+        let mut keymap = Keymap::new(vec![KeyBinding::new("ctrl-a", ActionAlpha {}, None)]);
+        let input = [Keystroke::parse("ctrl-a").unwrap()];
+        assert_eq!(keymap.bindings_for_input(&input, &[]).0.len(), 1);
+
+        keymap.add_bindings([KeyBinding::new("ctrl-a", ActionBeta {}, None)]);
+        let (bindings, _) = keymap.bindings_for_input(&input, &[]);
+        assert!(bindings[0].action.partial_eq(&ActionBeta {}));
+        assert_eq!(bindings.len(), 2);
+
+        keymap.clear();
+        assert!(keymap.bindings_for_input(&input, &[]).0.is_empty());
+        keymap.add_bindings([KeyBinding::new("ctrl-b", ActionGamma {}, None)]);
+        assert!(keymap.bindings_for_input(&input, &[]).0.is_empty());
     }
 
     fn describe_bindings(bindings: &[KeyBinding]) -> Vec<(String, &'static str)> {
