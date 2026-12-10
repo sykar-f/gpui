@@ -40,7 +40,7 @@ use gpui::{
 };
 use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{
     rect::{RectF, RectI},
     transform2d::Transform2F,
@@ -89,6 +89,10 @@ struct AppleTextSystemState {
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
     /// keeps the fonts it sets instead of making a fresh one for each run of each line.
     sized_fonts: FxHashMap<(FontId, u32), CTFont>,
+    /// The sized fonts `rasterize_glyph` draws with, keyed like `sized_fonts`. Rasterizing
+    /// runs under the read lock, so they have a lock of their own. A fresh `CTFont` makes
+    /// CoreText rebuild its caches for the font, which costs more than drawing a glyph.
+    raster_fonts: Mutex<FxHashMap<(FontId, u32), CTFont>>,
     /// Shaped font runs keyed by `run_layout_key`. `layout_line` sets adjacent runs in
     /// different fonts, so CoreText shapes each run of a line as it would shape it alone.
     run_layouts: FxHashMap<Box<[u8]>, RunLayout>,
@@ -273,6 +277,7 @@ impl AppleTextSystem {
             has_color_glyphs: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
+            raster_fonts: Mutex::new(FxHashMap::default()),
             run_layouts: FxHashMap::default(),
             run_layout_bytes: 0,
             run_layout_key: Vec::new(),
@@ -702,9 +707,7 @@ impl AppleTextSystemState {
             } else {
                 cx.set_gray_fill_color(0.0, 1.0);
             }
-            self.fonts[params.font_id.0]
-                .native_font()
-                .clone_with_font_size(f32::from(params.font_size) as CGFloat)
+            self.raster_font(params.font_id, params.font_size)
                 .draw_glyphs(
                     &[params.glyph_id.0 as CGGlyph],
                     &[CGPoint::new(
@@ -723,6 +726,23 @@ impl AppleTextSystemState {
 
             Ok((bitmap_size, bytes))
         }
+    }
+
+    /// The font `rasterize_glyph` draws with, made once for each font and size.
+    fn raster_font(&self, font_id: FontId, size: Pixels) -> CTFont {
+        let key = (font_id, f32::from(size).to_bits());
+        let mut fonts = self.raster_fonts.lock();
+        if let Some(font) = fonts.get(&key) {
+            return font.clone();
+        }
+        if fonts.len() >= MAX_SIZED_FONTS {
+            fonts.clear();
+        }
+        let font = self.fonts[font_id.0]
+            .native_font()
+            .clone_with_font_size(f32::from(size) as CGFloat);
+        fonts.insert(key, font.clone());
+        font
     }
 
     fn sized_font(&mut self, font_id: FontId, size: Pixels) -> CTFont {
@@ -1878,8 +1898,11 @@ mod lenient_font_attributes {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALL_SPACE_CUTS, MAX_RUN_LAYOUT_BYTES, MAX_RUN_LAYOUT_LINE_LEN, MAX_RUN_LAYOUTS,
-        MAX_SIZED_FONTS, run_font_size, run_layouts_compose, set_run_layout_key,
+        ALL_SPACE_CUTS, AppleTextSystemState, Bounds, CGColorSpace, CGContext, CGFloat, CGGlyph,
+        CGPoint, CGTextDrawingMode, DevicePixels, MAX_RUN_LAYOUT_BYTES, MAX_RUN_LAYOUT_LINE_LEN,
+        MAX_RUN_LAYOUTS, MAX_SIZED_FONTS, RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, Size,
+        kCGImageAlphaOnly, kCGImageAlphaPremultipliedLast, run_font_size, run_layouts_compose,
+        set_run_layout_key, swap_rgba_pa_to_bgra,
     };
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
@@ -3434,5 +3457,208 @@ mod tests {
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
+    }
+
+    /// `rasterize_glyph` as it was before it reused sized fonts: a fresh `CTFont`, bitmap
+    /// context and buffer for every glyph, and one pixel at a time through
+    /// `swap_rgba_pa_to_bgra` for emoji.
+    fn rasterize_glyph_reference(
+        state: &AppleTextSystemState,
+        params: &RenderGlyphParams,
+        glyph_bounds: Bounds<DevicePixels>,
+    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
+            anyhow::bail!("glyph bounds are empty");
+        }
+        let mut bitmap_size = glyph_bounds.size;
+        if params.subpixel_variant.x > 0 {
+            bitmap_size.width += DevicePixels(1);
+        }
+        if params.subpixel_variant.y > 0 {
+            bitmap_size.height += DevicePixels(1);
+        }
+
+        let mut bytes;
+        let cx;
+        if params.is_emoji {
+            bytes = vec![0; bitmap_size.width.0 as usize * 4 * bitmap_size.height.0 as usize];
+            cx = CGContext::create_bitmap_context(
+                Some(bytes.as_mut_ptr() as *mut _),
+                bitmap_size.width.0 as usize,
+                bitmap_size.height.0 as usize,
+                8,
+                bitmap_size.width.0 as usize * 4,
+                &CGColorSpace::create_device_rgb(),
+                kCGImageAlphaPremultipliedLast,
+            );
+        } else {
+            bytes = vec![0; bitmap_size.width.0 as usize * bitmap_size.height.0 as usize];
+            cx = CGContext::create_bitmap_context(
+                Some(bytes.as_mut_ptr() as *mut _),
+                bitmap_size.width.0 as usize,
+                bitmap_size.height.0 as usize,
+                8,
+                bitmap_size.width.0 as usize,
+                &CGColorSpace::create_device_gray(),
+                kCGImageAlphaOnly,
+            );
+        }
+        cx.translate(
+            -glyph_bounds.origin.x.0 as CGFloat,
+            (glyph_bounds.origin.y.0 + glyph_bounds.size.height.0) as CGFloat,
+        );
+        cx.scale(
+            params.scale_factor as CGFloat,
+            params.scale_factor as CGFloat,
+        );
+        let subpixel_shift = params
+            .subpixel_variant
+            .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
+        cx.set_text_drawing_mode(CGTextDrawingMode::CGTextFill);
+        cx.set_allows_antialiasing(true);
+        cx.set_should_antialias(true);
+        cx.set_allows_font_subpixel_positioning(true);
+        cx.set_should_subpixel_position_fonts(true);
+        cx.set_allows_font_subpixel_quantization(false);
+        cx.set_should_subpixel_quantize_fonts(false);
+        if params.dilation > 0 {
+            let luminance = params.dilation as f64 * 0.25;
+            cx.set_should_smooth_fonts(true);
+            cx.set_gray_fill_color(luminance, 1.0);
+        } else {
+            cx.set_gray_fill_color(0.0, 1.0);
+        }
+        state.fonts[params.font_id.0]
+            .native_font()
+            .clone_with_font_size(f32::from(params.font_size) as CGFloat)
+            .draw_glyphs(
+                &[params.glyph_id.0 as CGGlyph],
+                &[CGPoint::new(
+                    (subpixel_shift.x / params.scale_factor) as CGFloat,
+                    (subpixel_shift.y / params.scale_factor) as CGFloat,
+                )],
+                cx,
+            );
+        if params.is_emoji {
+            for pixel in bytes.chunks_exact_mut(4) {
+                swap_rgba_pa_to_bgra(pixel);
+            }
+        }
+        Ok((bitmap_size, bytes))
+    }
+
+    /// Glyphs of the bundled fonts, a color font, and the emoji font CoreText falls back to,
+    /// with whether each is an emoji.
+    fn raster_test_glyphs(fonts: &AppleTextSystem) -> Vec<(FontId, GlyphId, bool)> {
+        let mut glyphs = Vec::new();
+        for family in ["Lilex", "IBM Plex Sans"] {
+            let font_id = fonts.font_id(&font(family)).unwrap();
+            for ch in "AaBgjmQ@%&|ÀéŁ{}".chars() {
+                if let Some(glyph_id) = fonts.glyph_for_char(font_id, ch) {
+                    glyphs.push((font_id, glyph_id, false));
+                }
+            }
+        }
+        let color_id = fonts.font_id(&font("GpuiTestColor")).unwrap();
+        for ch in "ABC".chars() {
+            if let Some(glyph_id) = fonts.glyph_for_char(color_id, ch) {
+                glyphs.push((color_id, glyph_id, true));
+            }
+        }
+        let base = fonts.font_id(&font("Lilex")).unwrap();
+        let text = "😀🎉❤️🚀";
+        let layout = fonts.layout_line(
+            text,
+            px(14.),
+            &[FontRun {
+                len: text.len(),
+                font_id: base,
+            }],
+        );
+        for run in &layout.runs {
+            if run.font_id != base {
+                for glyph in &run.glyphs {
+                    glyphs.push((run.font_id, glyph.id, true));
+                }
+            }
+        }
+        glyphs
+    }
+
+    fn fonts_with_raster_fonts() -> AppleTextSystem {
+        let fonts = fonts_with_bundled();
+        fonts
+            .add_fonts(vec![
+                include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")
+                    .as_slice()
+                    .into(),
+            ])
+            .unwrap();
+        fonts
+    }
+
+    #[test]
+    fn test_rasterize_glyph_matches_fresh_fonts_and_contexts() {
+        let fonts = fonts_with_raster_fonts();
+        let glyphs = raster_test_glyphs(&fonts);
+        assert!(glyphs.iter().any(|glyph| glyph.2));
+        let mut compared = 0;
+        // Each size twice, so that glyphs are drawn with a font made for an earlier glyph.
+        for font_size in [9.0f32, 13.5, 16.0, 13.5, 31.25, 9.0] {
+            for scale_factor in [1.0f32, 2.0] {
+                for &(font_id, glyph_id, is_emoji) in &glyphs {
+                    for (x, dilation) in [(0u8, 0u8), (1, 0), (3, 2), (2, 4)] {
+                        let params = RenderGlyphParams {
+                            font_id,
+                            glyph_id,
+                            font_size: px(font_size),
+                            subpixel_variant: gpui::point(x, if x == 3 { 1 } else { 0 }),
+                            scale_factor,
+                            is_emoji,
+                            subpixel_rendering: false,
+                            dilation,
+                        };
+                        let state = fonts.0.read();
+                        let bounds = state.raster_bounds(&params);
+                        let Ok(bounds) = bounds else { continue };
+                        let expected = rasterize_glyph_reference(&state, &params, bounds);
+                        let actual = state.rasterize_glyph(&params, bounds);
+                        match (expected, actual) {
+                            (Ok(expected), Ok(actual)) => {
+                                assert_eq!(expected.0, actual.0, "{params:?}");
+                                assert!(expected.1 == actual.1, "{params:?}");
+                                compared += 1;
+                            }
+                            (Err(_), Err(_)) => {}
+                            _ => panic!("only one of them failed for {params:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+    }
+
+    #[test]
+    fn test_rasterize_glyph_bounds_its_fonts() {
+        let fonts = fonts_with_raster_fonts();
+        let font_id = fonts.font_id(&font("Lilex")).unwrap();
+        let glyph_id = fonts.glyph_for_char(font_id, 'a').unwrap();
+        let state = fonts.0.read();
+        for step in 0..MAX_SIZED_FONTS * 2 + 10 {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(10.0 + step as f32 * 0.01),
+                subpixel_variant: gpui::point(0, 0),
+                scale_factor: 2.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = state.raster_bounds(&params).unwrap();
+            state.rasterize_glyph(&params, bounds).unwrap();
+            assert!(state.raster_fonts.lock().len() <= MAX_SIZED_FONTS);
+        }
     }
 }
