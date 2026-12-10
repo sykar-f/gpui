@@ -1,13 +1,16 @@
 use crate::SharedString;
 use anyhow::{Context as _, Result};
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 /// A datastructure for resolving whether an action should be dispatched
 /// at this point in the element tree. Contains a set of identifiers
 /// and/or key value pairs representing the current context for the
 /// keymap.
+///
+/// Cloning is cheap: the entries are shared until one of the clones is changed. Resolving a key
+/// press clones every context on the path to the focused element.
 #[derive(Clone, Default, Eq, PartialEq, Hash)]
-pub struct KeyContext(Vec<ContextEntry>);
+pub struct KeyContext(Arc<Vec<ContextEntry>>);
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 /// An entry in a KeyContext
@@ -99,14 +102,14 @@ impl KeyContext {
 
     /// Clear this context.
     pub fn clear(&mut self) {
-        self.0.clear();
+        Arc::make_mut(&mut self.0).clear();
     }
 
     /// Extend this context with another context.
     pub fn extend(&mut self, other: &Self) {
-        for entry in &other.0 {
+        for entry in other.0.iter() {
             if !self.contains(&entry.key) {
-                self.0.push(entry.clone());
+                Arc::make_mut(&mut self.0).push(entry.clone());
             }
         }
     }
@@ -116,7 +119,7 @@ impl KeyContext {
         let key = identifier.into();
 
         if !self.contains(&key) {
-            self.0.push(ContextEntry { key, value: None })
+            Arc::make_mut(&mut self.0).push(ContextEntry { key, value: None })
         }
     }
 
@@ -124,7 +127,7 @@ impl KeyContext {
     pub fn set<S1: Into<SharedString>, S2: Into<SharedString>>(&mut self, key: S1, value: S2) {
         let key = key.into();
         if !self.contains(&key) {
-            self.0.push(ContextEntry {
+            Arc::make_mut(&mut self.0).push(ContextEntry {
                 key,
                 value: Some(value.into()),
             })
@@ -515,6 +518,31 @@ mod tests {
 
     use super::*;
     use KeyBindingContextPredicate::*;
+
+    #[test]
+    fn test_changing_a_clone_leaves_the_original_alone() {
+        let original = KeyContext::parse("Editor mode=full").unwrap();
+        let mut changed = original.clone();
+        changed.add("Extra");
+        changed.set("vim", "normal");
+        assert_eq!(original, KeyContext::parse("Editor mode=full").unwrap());
+        assert!(!original.contains("Extra"));
+        assert!(changed.contains("Extra"));
+        assert_eq!(
+            changed.get("vim").map(|value| value.as_ref()),
+            Some("normal")
+        );
+
+        let mut cleared = original.clone();
+        cleared.clear();
+        assert!(cleared.is_empty());
+        assert!(!original.is_empty());
+
+        let mut extended = original.clone();
+        extended.extend(&changed);
+        assert!(extended.contains("Extra"));
+        assert!(!original.contains("Extra"));
+    }
 
     #[test]
     fn test_actions_definition() {
