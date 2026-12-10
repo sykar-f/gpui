@@ -211,6 +211,11 @@ impl DispatchTree {
         self.nodes.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn nodes_capacity(&self) -> usize {
+        self.nodes.capacity()
+    }
+
     pub fn push_node(&mut self) -> DispatchNodeId {
         let parent = self.node_stack.last().copied();
         let node_id = DispatchNodeId(self.nodes.len());

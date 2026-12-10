@@ -236,6 +236,9 @@ pub struct Scene {
     animations: Vec<SpriteAnimation>,
     sort_scratch: SortScratch,
     contents_id: Option<SceneContentsId>,
+    /// The most layers `layers` queued at once since the scene was cleared: by then the queue
+    /// is always empty, as closing the outermost layer drains it.
+    layers_used: usize,
     shrink: [ShrinkPolicy; 15],
 }
 
@@ -330,7 +333,7 @@ impl Scene {
         painted_surfaces.clear_vec(&mut self.painted_surfaces);
         self.primitive_bounds.clear();
         layer_stack.clear_vec(&mut self.layer_stack);
-        let used_layers = self.layers.len();
+        let used_layers = std::mem::take(&mut self.layers_used).max(self.layers.len());
         self.layers.clear();
         if let Some(target) =
             layers.record(used_layers, self.layers.capacity(), min_capacity::<Layer>())
@@ -404,6 +407,30 @@ impl Scene {
             .filter(move |index| *index < sprite_count)
     }
 
+    /// The capacity of every buffer the scene reuses from frame to frame.
+    #[cfg(test)]
+    pub(crate) fn buffer_capacities(&self) -> Vec<(&'static str, usize)> {
+        let mut capacities = vec![
+            ("paint_operations", self.paint_operations.capacity()),
+            ("painted_paths", self.painted_paths.capacity()),
+            ("painted_surfaces", self.painted_surfaces.capacity()),
+            ("layer_stack", self.layer_stack.capacity()),
+            ("layers", self.layers.capacity()),
+            ("paths", self.paths.capacity()),
+            ("shadows", self.shadows.capacity()),
+            ("quads", self.quads.capacity()),
+            ("underlines", self.underlines.capacity()),
+            ("monochrome_sprites", self.monochrome_sprites.capacity()),
+            ("subpixel_sprites", self.subpixel_sprites.capacity()),
+            ("polychrome_sprites", self.polychrome_sprites.capacity()),
+            ("surfaces", self.surfaces.capacity()),
+            ("native_views", self.native_views.capacity()),
+            ("animations", self.animations.capacity()),
+        ];
+        capacities.extend(self.primitive_bounds.page_capacities());
+        capacities
+    }
+
     pub fn len(&self) -> usize {
         self.paint_operations.len()
     }
@@ -448,6 +475,7 @@ impl Scene {
             });
         }
         if self.layer_stack.is_empty() {
+            self.layers_used = self.layers_used.max(self.layers.len());
             while let Some(layer) = self.layers.pop_front() {
                 self.insert_layer(layer);
             }

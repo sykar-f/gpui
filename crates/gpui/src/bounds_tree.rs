@@ -789,6 +789,17 @@ impl BoundsTree {
         self.search_stack.clear();
     }
 
+    /// The capacity of each tier's page buffers.
+    #[cfg(test)]
+    pub(crate) fn page_capacities(&self) -> impl Iterator<Item = (&'static str, usize)> + '_ {
+        self.tiers.iter().flat_map(|tier| {
+            [
+                ("bounds leaf pages", tier.leaf_pages.capacity()),
+                ("bounds internal pages", tier.internal_pages.capacity()),
+            ]
+        })
+    }
+
     /// Inserts bounds of the given kind into the tree and returns its assigned
     /// ordering.
     ///

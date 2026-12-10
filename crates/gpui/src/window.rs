@@ -1243,6 +1243,9 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    /// How many element states the frame held when it was finished. By the time the frame is
+    /// cleared, the next frame has taken most of them.
+    element_states_used: usize,
     shrink: [ShrinkPolicy; 11],
 }
 
@@ -1471,6 +1474,7 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            element_states_used: 0,
             shrink: Default::default(),
         }
     }
@@ -1491,7 +1495,8 @@ impl Frame {
             hitbox_hit_bounds,
             deferred_draws,
         ] = &mut self.shrink;
-        let used_element_states = self.element_states.len();
+        let used_element_states =
+            mem::take(&mut self.element_states_used).max(self.element_states.len());
         self.element_states.clear();
         if let Some(target) = element_states.record(
             used_element_states,
@@ -1527,6 +1532,30 @@ impl Frame {
             self.next_inspector_instance_ids.clear();
             self.inspector_hitboxes.clear();
         }
+    }
+
+    /// The capacity of every buffer the frame reuses from frame to frame, its scene's included.
+    #[cfg(test)]
+    pub(crate) fn buffer_capacities(&self) -> Vec<(&'static str, usize)> {
+        let mut capacities = vec![
+            ("element_states", self.element_states.capacity()),
+            (
+                "accessed_element_states",
+                self.accessed_element_states.capacity(),
+            ),
+            ("mouse_listeners", self.mouse_listeners.capacity()),
+            ("mouse_listener_types", self.mouse_listener_types.capacity()),
+            ("dispatch nodes", self.dispatch_tree.nodes_capacity()),
+            ("hitboxes", self.hitboxes.capacity()),
+            ("hitbox_hit_bounds", self.hitbox_hit_bounds.capacity()),
+            ("deferred_draws", self.deferred_draws.capacity()),
+            ("input_handlers", self.input_handlers.capacity()),
+            ("tooltip_requests", self.tooltip_requests.capacity()),
+            ("cursor_styles", self.cursor_styles.capacity()),
+            ("painted_images", self.painted_images.capacity()),
+        ];
+        capacities.extend(self.scene.buffer_capacities());
+        capacities
     }
 
     pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
@@ -1586,6 +1615,7 @@ impl Frame {
                 self.element_states.insert(element_state_key, element_state);
             }
         }
+        self.element_states_used = self.element_states.len();
 
         self.scene.finish();
         self.scene.assign_contents_id();
@@ -14090,6 +14120,109 @@ mod tests {
                 (quads, quad_capacity, hitbox_capacity, operations)
             );
         }
+    }
+
+    /// The capacity of everything a shrink policy may cut: both frames' buffers, the layout
+    /// tree's storage, the element arena and the element pools.
+    fn storage_capacities(window: &Window, cx: &crate::App) -> Vec<(String, usize)> {
+        let frames = [
+            ("rendered", &window.rendered_frame),
+            ("next", &window.next_frame),
+        ];
+        let mut capacities = frames
+            .iter()
+            .flat_map(|(frame_name, frame)| {
+                frame
+                    .buffer_capacities()
+                    .into_iter()
+                    .map(move |(name, capacity)| (format!("{frame_name} {name}"), capacity))
+            })
+            .collect::<Vec<_>>();
+        capacities.push((
+            "layout node storage".into(),
+            window.layout_node_high_water(),
+        ));
+        capacities.push(("element arena".into(), cx.element_arena.borrow().capacity()));
+        let [styles, children] = crate::elements::element_pool_capacities();
+        capacities.push(("style pool".into(), styles));
+        capacities.push(("children pool".into(), children));
+        capacities
+    }
+
+    /// Asserts that `draw` changes no capacity of [`storage_capacities`] in `frames` frames,
+    /// once a few frames have let everything reach its steady size.
+    fn assert_storage_stays_put(
+        cx: &mut crate::VisualTestContext,
+        frames: usize,
+        mut draw: impl FnMut(usize, &mut crate::VisualTestContext),
+    ) {
+        for frame in 0..4 {
+            draw(frame, cx);
+        }
+        let steady = cx.update(|window, cx| storage_capacities(window, cx));
+        for frame in 4..frames {
+            draw(frame, cx);
+            let capacities = cx.update(|window, cx| storage_capacities(window, cx));
+            let changed = steady
+                .iter()
+                .zip(&capacities)
+                .filter(|(before, after)| before != after)
+                .map(|((name, before), (_, after))| format!("{name}: {before} -> {after}"))
+                .collect::<Vec<_>>();
+            assert!(changed.is_empty(), "frame {frame} changed {changed:?}");
+        }
+    }
+
+    /// Two thousand clickable cells, each with element state, and as many layers nested in
+    /// one, so that both the element state maps and the scene's layer queue are larger than
+    /// a shrink policy leaves alone.
+    struct ManyStatesView;
+
+    impl Render for ManyStatesView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_wrap()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        |bounds, _, window, _| {
+                            window.paint_layer(|window| {
+                                for _ in 0..2_000 {
+                                    window.paint_layer(|window| {
+                                        window
+                                            .paint_quad(crate::fill(bounds, hsla(0., 0., 0.5, 1.)));
+                                    });
+                                }
+                            });
+                        },
+                    )
+                    .size(px(10.)),
+                )
+                .children((0..2_000).map(|cell| {
+                    div()
+                        .id(cell)
+                        .size(px(2.))
+                        .bg(hsla(0., 0., 0.5, 1.))
+                        .on_click(|_, _, _| {})
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn test_steady_ui_never_reallocates_frame_storage(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ManyStatesView);
+        assert_storage_stays_put(
+            cx,
+            2 * crate::shrink::SHRINK_AFTER_USES as usize + 8,
+            |_, cx| {
+                cx.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+            },
+        );
     }
 
     /// Paints an SVG icon at a size that grows by a pixel each time the view renders, as a

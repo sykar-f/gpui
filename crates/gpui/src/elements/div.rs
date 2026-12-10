@@ -2156,6 +2156,15 @@ pub(crate) fn style_refinement_pool_len() -> usize {
     STYLE_REFINEMENT_POOL.with(|pool| pool.borrow().len())
 }
 
+/// The capacity of this thread's style box and children vector pools.
+#[cfg(test)]
+pub(crate) fn element_pool_capacities() -> [usize; 2] {
+    [
+        STYLE_REFINEMENT_POOL.with(|pool| pool.borrow().capacity()),
+        CHILDREN_POOL.with(|pool| pool.borrow().capacity()),
+    ]
+}
+
 /// The children pool is not shrunk below this many vectors.
 const MIN_RETAINED_CHILDREN_VECS: usize = 64;
 
