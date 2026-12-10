@@ -146,6 +146,9 @@ pub struct TaffyLayoutEngine {
     /// entry always describes the node that holds the slot now.
     frame_stamp: u64,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// How many times a node's Taffy style was set, which marks it and its ancestors dirty.
+    #[cfg(test)]
+    style_sets: usize,
 }
 
 /// What [`TaffyLayoutEngine`] computed for one node this frame.
@@ -215,8 +218,12 @@ struct CachedNode {
     source: LayoutSource,
     /// The last frame the node was requested in.
     frame: u64,
-    /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
-    stretched: bool,
+    /// The device-pixel lengths `stretch_auto_size_to_fill` gave the node's `auto` width
+    /// and height (`None` for a dimension it left alone), if it changed the Taffy style
+    /// since the style was converted.
+    stretched: Option<Size<Option<f32>>>,
+    /// The last frame `stretch_auto_size_to_fill` was applied to the node in.
+    stretched_frame: u64,
 }
 
 /// `Style::default()`, which requests pass with [`default_refinement`] to say that their
@@ -312,6 +319,10 @@ struct LayoutCache {
     /// misses reuses one before allocating, and those still unused at the end of this
     /// frame are removed.
     free_nodes: Vec<NodeId>,
+    /// Requested nodes that kept the style a root's stretch gave them in an earlier
+    /// frame. Unless stretched again this frame, they get their own style back before
+    /// anything is laid out.
+    stretched_nodes: Vec<NodeId>,
     frame: u64,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
@@ -334,6 +345,8 @@ impl TaffyLayoutEngine {
             frame_nodes: Vec::new(),
             frame_stamp: 1,
             layout_bounds_scratch_space: Vec::new(),
+            #[cfg(test)]
+            style_sets: 0,
         }
     }
 
@@ -365,8 +378,14 @@ impl TaffyLayoutEngine {
         self.taffy.total_node_count()
     }
 
+    #[cfg(test)]
+    pub(crate) fn style_sets(&self) -> usize {
+        self.style_sets
+    }
+
     /// Ends the frame: nodes that weren't requested during it are evicted.
     pub fn clear(&mut self) {
+        self.restore_stale_stretches();
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
         self.frame_stamp += 1;
@@ -506,29 +525,39 @@ impl TaffyLayoutEngine {
                 node.frame, frame,
                 "layout node requested twice in one frame"
             );
-            if node.stretched
-                || !node
-                    .source
-                    .matches(style, refinement, rem_size, scale_factor)
+            if !node
+                .source
+                .matches(style, refinement, rem_size, scale_factor)
             {
                 let layout_style = LayoutStyle::new(style, rem_size, scale_factor);
                 let taffy_style = layout_style.to_taffy();
                 node.source = LayoutSource::new(layout_style, refinement, rem_size, scale_factor);
-                node.stretched = false;
+                node.stretched = None;
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
                     taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
+                    #[cfg(test)]
+                    {
+                        self.style_sets += 1;
+                    }
                 }
             } else {
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 assert_eq!(
                     taffy.style(id).expect(EXPECT_MESSAGE),
-                    &LayoutStyle::new(style, rem_size, scale_factor).to_taffy(),
+                    &stretch_taffy_style(
+                        LayoutStyle::new(style, rem_size, scale_factor).to_taffy(),
+                        node.stretched
+                    ),
                     "a layout node's style was kept although its element's style converts \
                      to a different one"
                 );
                 if let (LayoutSource::Resolved(_), Some(refinement)) = (&node.source, refinement) {
                     // Compares the refinement next time, which is cheaper.
                     node.source = LayoutSource::refined(refinement, rem_size, scale_factor);
+                }
+                if node.stretched.is_some() {
+                    // Stretching it again to the same size, as a root, leaves it untouched.
+                    cache.stretched_nodes.push(id);
                 }
             }
             if !taffy.child_ids(id).eq(children.iter().copied()) {
@@ -541,16 +570,21 @@ impl TaffyLayoutEngine {
             let source = LayoutSource::new(layout_style, refinement, rem_size, scale_factor);
             let id = if let Some(id) = cache.free_nodes.pop() {
                 taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
+                #[cfg(test)]
+                {
+                    self.style_sets += 1;
+                }
                 let node = &mut cache.nodes[node_key(id)];
                 node.source = source;
-                node.stretched = false;
+                node.stretched = None;
                 id
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
                 let node = CachedNode {
                     source,
                     frame,
-                    stretched: false,
+                    stretched: None,
+                    stretched_frame: 0,
                 };
                 cache.nodes.insert(node_key(id), node);
                 id
@@ -579,27 +613,80 @@ impl TaffyLayoutEngine {
         size: Size<Pixels>,
         scale_factor: f32,
     ) {
-        let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
-        let stretch_width = style.size.width.is_auto();
-        let stretch_height = style.size.height.is_auto();
-        if !stretch_width && !stretch_height {
+        let width = round_to_device_pixel(size.width.0, scale_factor);
+        let height = round_to_device_pixel(size.height.0, scale_factor);
+        let frame = self.cache.frame;
+        let node = self.cache.nodes.get_mut(node_key(id.0));
+        let stretched = if let Some(node) = node
+            && let Some(kept) = node.stretched
+        {
+            // The node kept last frame's stretch: its style is unchanged, so the same
+            // dimensions are `auto`.
+            node.stretched_frame = frame;
+            let stretched = Size {
+                width: kept.width.map(|_| width),
+                height: kept.height.map(|_| height),
+            };
+            if stretched == kept {
+                return;
+            }
+            node.stretched = Some(stretched);
+            stretched
+        } else {
+            let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
+            let stretched = Size {
+                width: style.size.width.is_auto().then_some(width),
+                height: style.size.height.is_auto().then_some(height),
+            };
+            if stretched.width.is_none() && stretched.height.is_none() {
+                return;
+            }
+            // The node's style must be restored before it is laid out in a frame that
+            // doesn't stretch it again; it may not be a root by then.
+            if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
+                node.stretched = Some(stretched);
+                node.stretched_frame = frame;
+            }
+            stretched
+        };
+        let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE).clone();
+        self.set_taffy_style(id.0, stretch_taffy_style(style, Some(stretched)));
+    }
+
+    /// Gives back their own style to the nodes that kept a stretch from an earlier frame
+    /// and were not stretched again in this one.
+    fn restore_stale_stretches(&mut self) {
+        if self.cache.stretched_nodes.is_empty() {
             return;
         }
-        // The next request for this node must restore its style, unless it is stretched
-        // again; it may not be a root by then.
-        if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
-            node.stretched = true;
+        let frame = self.cache.frame;
+        for id in std::mem::take(&mut self.cache.stretched_nodes) {
+            let Some(node) = self.cache.nodes.get_mut(node_key(id)) else {
+                continue;
+            };
+            if node.stretched_frame == frame {
+                continue;
+            }
+            let Some(stretched) = node.stretched.take() else {
+                continue;
+            };
+            let mut style = self.taffy.style(id).expect(EXPECT_MESSAGE).clone();
+            if stretched.width.is_some() {
+                style.size.width = taffy::style::Dimension::auto();
+            }
+            if stretched.height.is_some() {
+                style.size.height = taffy::style::Dimension::auto();
+            }
+            self.set_taffy_style(id, style);
         }
-        let mut style = style.clone();
-        if stretch_width {
-            style.size.width =
-                taffy::style::Dimension::length(round_to_device_pixel(size.width.0, scale_factor));
+    }
+
+    fn set_taffy_style(&mut self, id: NodeId, style: taffy::style::Style) {
+        self.taffy.set_style(id, style).expect(EXPECT_MESSAGE);
+        #[cfg(test)]
+        {
+            self.style_sets += 1;
         }
-        if stretch_height {
-            style.size.height =
-                taffy::style::Dimension::length(round_to_device_pixel(size.height.0, scale_factor));
-        }
-        self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
     }
 
     // Used to understand performance
@@ -667,6 +754,8 @@ impl TaffyLayoutEngine {
         //     println!("N{} --> N{}", u64::from(a), u64::from(b));
         // }
         //
+
+        self.restore_stale_stretches();
 
         // A node computed as a root may still be attached to a parent from an earlier
         // frame that no element requested in this one. Its layout must not be relative to
@@ -941,6 +1030,22 @@ impl From<LayoutId> for NodeId {
     fn from(layout_id: LayoutId) -> NodeId {
         layout_id.0
     }
+}
+
+/// `style` with the dimensions `stretched` names set to its lengths.
+fn stretch_taffy_style(
+    mut style: taffy::style::Style,
+    stretched: Option<Size<Option<f32>>>,
+) -> taffy::style::Style {
+    if let Some(stretched) = stretched {
+        if let Some(width) = stretched.width {
+            style.size.width = taffy::style::Dimension::length(width);
+        }
+        if let Some(height) = stretched.height {
+            style.size.height = taffy::style::Dimension::length(height);
+        }
+    }
+    style
 }
 
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
@@ -2224,7 +2329,12 @@ mod tests {
                 };
                 div()
                     .flex()
-                    .child(div().flex().debug_selector(|| "wrapper".into()).child(child))
+                    .child(
+                        div()
+                            .flex()
+                            .debug_selector(|| "wrapper".into())
+                            .child(child),
+                    )
                     .into_any_element()
             })
         };
@@ -2392,6 +2502,34 @@ mod tests {
                 size(px(900.), px(400.)),
             ]
         );
+    }
+
+    #[crate::test]
+    fn unchanged_root_keeps_its_stretched_style(cx: &mut TestAppContext) {
+        let frames: Rc<Vec<Frame>> = Rc::new(vec![frame(|_| {
+            div()
+                .flex()
+                .flex_wrap()
+                .children((0..3).map(|ix| div().size(px(10. + ix as f32))))
+                .into_any_element()
+        })]);
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+                frame: Rc::new(Cell::new(0)),
+                frames,
+            })
+            .into();
+        let style_sets = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, _| window.layout_style_sets())
+                .unwrap()
+        };
+        draw(cx, window);
+        let before = style_sets(cx);
+        draw(cx, window);
+        draw(cx, window);
+        // Setting a node's style marks the node and its ancestors dirty, so the root
+        // would be laid out again over all its children.
+        assert_eq!(style_sets(cx) - before, 0);
     }
 
     #[test]
