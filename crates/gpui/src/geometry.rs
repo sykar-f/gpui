@@ -1658,6 +1658,120 @@ impl<T: PartialOrd + Clone + Debug + Default + PartialEq> Bounds<T> {
     }
 }
 
+#[inline(always)]
+fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+#[inline(always)]
+fn min_f32(a: f32, b: f32) -> f32 {
+    if a <= b { a } else { b }
+}
+
+macro_rules! impl_f32_bounds_ops {
+    ($unit:ident) => {
+        impl Bounds<$unit> {
+            /// [`Bounds::intersect`], comparing coordinates as `f32`. For the frame's hot
+            /// paths, which run it per glyph and per primitive.
+            ///
+            /// The generic methods compare through `PartialOrd`, which `Pixels` and
+            /// `ScaledPixels` implement as a total order so that sorting is well defined:
+            /// `ScaledPixels` with `f32::total_cmp`, `Pixels` with `partial_cmp` and a
+            /// `total_cmp` fallback for NaN. Each comparison then costs integer transforms
+            /// or branches, and the compiler can't vectorize them. The `_f32` variants make
+            /// the same comparisons, in the same order, on the `f32` values, which compile
+            /// to two-lane compare-and-select instructions.
+            ///
+            /// For coordinates and corners that are not NaN they return exactly what the
+            /// generic methods return, with one exception: `0.0` and `-0.0` compare equal
+            /// as `f32`, where `ScaledPixels`'s total order puts `-0.0` first, so a
+            /// `ScaledPixels` result may hold one zero where the generic method holds the
+            /// other. The two zeros compare equal, and `Pixels` already orders them as
+            /// equal. A NaN makes every comparison false, where the total order puts NaN
+            /// above or below everything; bounds with a NaN coordinate have no meaningful
+            /// intersection either way.
+            #[inline(always)]
+            pub(crate) fn intersect_f32(&self, other: &Self) -> Self {
+                let left = max_f32(self.origin.x.0, other.origin.x.0);
+                let top = max_f32(self.origin.y.0, other.origin.y.0);
+                let right = max_f32(
+                    min_f32(
+                        self.origin.x.0 + self.size.width.0,
+                        other.origin.x.0 + other.size.width.0,
+                    ),
+                    left,
+                );
+                let bottom = max_f32(
+                    min_f32(
+                        self.origin.y.0 + self.size.height.0,
+                        other.origin.y.0 + other.size.height.0,
+                    ),
+                    top,
+                );
+                Bounds {
+                    origin: Point::new($unit(left), $unit(top)),
+                    size: Size::new($unit(right - left), $unit(bottom - top)),
+                }
+            }
+        }
+    };
+}
+
+impl_f32_bounds_ops!(Pixels);
+impl_f32_bounds_ops!(ScaledPixels);
+
+impl Bounds<Pixels> {
+    /// [`Bounds::intersects`], comparing coordinates as `f32`. See [`Bounds::intersect_f32`].
+    #[inline(always)]
+    pub(crate) fn intersects_f32(&self, other: &Self) -> bool {
+        self.origin.x.0 < other.origin.x.0 + other.size.width.0
+            && self.origin.x.0 + self.size.width.0 > other.origin.x.0
+            && self.origin.y.0 < other.origin.y.0 + other.size.height.0
+            && self.origin.y.0 + self.size.height.0 > other.origin.y.0
+    }
+}
+
+// `Bounds<ScaledPixels>::intersects` keeps the total order: the bounds tree's integer
+// encoding of coordinates reproduces it, and its results must agree with it.
+impl Bounds<ScaledPixels> {
+    /// [`Bounds::union`], comparing coordinates as `f32`. See [`Bounds::intersect_f32`].
+    #[inline(always)]
+    pub(crate) fn union_f32(&self, other: &Self) -> Self {
+        let left = min_f32(self.origin.x.0, other.origin.x.0);
+        let top = min_f32(self.origin.y.0, other.origin.y.0);
+        let right = max_f32(
+            self.origin.x.0 + self.size.width.0,
+            other.origin.x.0 + other.size.width.0,
+        );
+        let bottom = max_f32(
+            self.origin.y.0 + self.size.height.0,
+            other.origin.y.0 + other.size.height.0,
+        );
+        Bounds {
+            origin: Point::new(ScaledPixels(left), ScaledPixels(top)),
+            size: Size::new(ScaledPixels(right - left), ScaledPixels(bottom - top)),
+        }
+    }
+
+    /// [`Bounds::join`], comparing coordinates as `f32`. See [`Bounds::intersect_f32`].
+    #[inline(always)]
+    pub(crate) fn join_f32(&self, other: &Self) -> Self {
+        if self.is_empty_f32() {
+            *other
+        } else if other.is_empty_f32() {
+            *self
+        } else {
+            self.union_f32(other)
+        }
+    }
+
+    /// [`Bounds::is_empty`], comparing the size as `f32`. See [`Bounds::intersect_f32`].
+    #[inline(always)]
+    pub(crate) fn is_empty_f32(&self) -> bool {
+        self.size.width.0 <= 0.0 || self.size.height.0 <= 0.0
+    }
+}
+
 impl<T: Clone + Debug + Default + PartialEq + Display + Add<T, Output = T>> Display for Bounds<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -4163,5 +4277,194 @@ mod tests {
 
         // Test Case 3: Bounds intersecting with themselves
         assert!(bounds1.intersects(&bounds1));
+    }
+
+    const EDGE_COORDINATES: [f32; 16] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        10.0,
+        -10.0,
+        1e-45,
+        -1e-45,
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        16_777_216.0,
+        -16_777_217.0,
+    ];
+
+    /// Bounds built from edge coordinates and sizes, then random ones on a coarse grid
+    /// so that edges often touch or coincide.
+    fn f32_bounds_cases() -> Vec<[f32; 4]> {
+        use rand::{Rng, SeedableRng};
+        let mut cases = Vec::new();
+        for &origin in &EDGE_COORDINATES {
+            for &size in &EDGE_COORDINATES {
+                cases.push([origin, origin, size, size]);
+                cases.push([origin, 0.0, size, 1.0]);
+                cases.push([0.0, origin, 1.0, size]);
+            }
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        for _ in 0..4000 {
+            let mut coordinate = || match rng.random_range(0..8) {
+                0 => EDGE_COORDINATES[rng.random_range(0..EDGE_COORDINATES.len())],
+                1 => rng.random_range(-1000.0..1000.0),
+                _ => rng.random_range(-8..8) as f32 * 0.5,
+            };
+            cases.push([coordinate(), coordinate(), coordinate(), coordinate()]);
+        }
+        cases
+    }
+
+    fn has_nan_corner(values: [f32; 4]) -> bool {
+        let [x, y, width, height] = values;
+        [x, y, x + width, y + height].iter().any(|v| v.is_nan())
+    }
+
+    fn same_bits(a: f32, b: f32) -> bool {
+        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+    }
+
+    fn same_value(a: f32, b: f32) -> bool {
+        a == b || (a.is_nan() && b.is_nan())
+    }
+
+    fn pixel_bounds([x, y, width, height]: [f32; 4]) -> Bounds<Pixels> {
+        bounds(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    fn scaled_bounds([x, y, width, height]: [f32; 4]) -> Bounds<ScaledPixels> {
+        bounds(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            size(ScaledPixels(width), ScaledPixels(height)),
+        )
+    }
+
+    fn pixel_values(bounds: Bounds<Pixels>) -> [f32; 4] {
+        [
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+            bounds.size.width.0,
+            bounds.size.height.0,
+        ]
+    }
+
+    fn scaled_values(bounds: Bounds<ScaledPixels>) -> [f32; 4] {
+        [
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+            bounds.size.width.0,
+            bounds.size.height.0,
+        ]
+    }
+
+    #[test]
+    fn test_pixels_f32_bounds_ops_match_generic_ones_bit_for_bit() {
+        let cases = f32_bounds_cases();
+        let mut compared = 0;
+        for (index, &a) in cases.iter().enumerate() {
+            // Every pair would be 25 M; a sliding window still pairs each edge case
+            // with many others.
+            for &b in cases.iter().skip(index).take(64) {
+                if has_nan_corner(a) || has_nan_corner(b) {
+                    continue;
+                }
+                let (bounds_a, bounds_b) = (pixel_bounds(a), pixel_bounds(b));
+                let generic = pixel_values(bounds_a.intersect(&bounds_b));
+                let f32_ops = pixel_values(bounds_a.intersect_f32(&bounds_b));
+                assert!(
+                    generic.iter().zip(f32_ops).all(|(&g, f)| same_bits(g, f)),
+                    "intersect of {a:?} and {b:?}: {generic:?} != {f32_ops:?}"
+                );
+                assert_eq!(
+                    bounds_a.intersects(&bounds_b),
+                    bounds_a.intersects_f32(&bounds_b),
+                    "intersects of {a:?} and {b:?}"
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared > 100_000, "only {compared} pairs compared");
+    }
+
+    #[test]
+    fn test_scaled_pixels_f32_bounds_ops_match_generic_ones_up_to_zero_sign() {
+        let cases = f32_bounds_cases();
+        let mut compared = 0;
+        for (index, &a) in cases.iter().enumerate() {
+            for &b in cases.iter().skip(index).take(64) {
+                if has_nan_corner(a) || has_nan_corner(b) {
+                    continue;
+                }
+                let (bounds_a, bounds_b) = (scaled_bounds(a), scaled_bounds(b));
+                for (operation, generic, f32_ops) in [
+                    (
+                        "intersect",
+                        bounds_a.intersect(&bounds_b),
+                        bounds_a.intersect_f32(&bounds_b),
+                    ),
+                    (
+                        "union",
+                        bounds_a.union(&bounds_b),
+                        bounds_a.union_f32(&bounds_b),
+                    ),
+                    (
+                        "join",
+                        bounds_a.join(&bounds_b),
+                        bounds_a.join_f32(&bounds_b),
+                    ),
+                ] {
+                    let (generic, f32_ops) = (scaled_values(generic), scaled_values(f32_ops));
+                    assert!(
+                        generic.iter().zip(f32_ops).all(|(&g, f)| same_value(g, f)),
+                        "{operation} of {a:?} and {b:?}: {generic:?} != {f32_ops:?}"
+                    );
+                }
+                assert_eq!(
+                    bounds_a.is_empty(),
+                    bounds_a.is_empty_f32(),
+                    "is_empty of {a:?}"
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared > 100_000, "only {compared} pairs compared");
+    }
+
+    #[test]
+    fn test_f32_bounds_ops_on_touching_and_empty_bounds() {
+        let unit = |x: f32, y: f32| {
+            bounds(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(1.0), ScaledPixels(1.0)),
+            )
+        };
+        // Bounds that share an edge don't overlap.
+        let touching = unit(0.0, 0.0).intersect_f32(&unit(1.0, 0.0));
+        assert!(touching.is_empty_f32());
+        assert_eq!(touching.origin.x, ScaledPixels(1.0));
+        assert_eq!(touching.size.width, ScaledPixels(0.0));
+        assert!(
+            !pixel_bounds([0.0, 0.0, 1.0, 1.0]).intersects_f32(&pixel_bounds([1.0, 0.0, 1.0, 1.0]))
+        );
+        // Joining skips empty bounds, including ones of zero or negative size.
+        let zero_width = bounds(
+            point(ScaledPixels(-5.0), ScaledPixels(-5.0)),
+            size(ScaledPixels(-0.0), ScaledPixels(3.0)),
+        );
+        assert_eq!(unit(2.0, 2.0).join_f32(&zero_width), unit(2.0, 2.0));
+        assert_eq!(zero_width.join_f32(&unit(2.0, 2.0)), unit(2.0, 2.0));
+        // Zero-size bounds intersect nothing, not even themselves.
+        let point_bounds = pixel_bounds([3.0, 3.0, 0.0, 0.0]);
+        assert!(!point_bounds.intersects_f32(&point_bounds));
+        // A NaN coordinate makes the comparisons false: such bounds intersect nothing.
+        let nan = pixel_bounds([f32::NAN, 0.0, 10.0, 10.0]);
+        assert!(!nan.intersects_f32(&pixel_bounds([0.0, 0.0, 10.0, 10.0])));
     }
 }

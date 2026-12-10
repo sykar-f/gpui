@@ -790,7 +790,7 @@ fn paint_line(
                     glyph_context = window.glyph_paint_context();
                     content_mask = window.content_mask().bounds;
                 }
-                if max_glyph_bounds.intersects(&content_mask) {
+                if max_glyph_bounds.intersects_f32(&content_mask) {
                     let vertical_offset = point(px(0.0), glyph.position.y);
                     if glyph.is_emoji {
                         window.paint_emoji_in(
@@ -1228,7 +1228,7 @@ impl LineGlyphs {
                 origin: point(glyph.x, row_y),
                 size: glyph.font_box,
             };
-            max_glyph_bounds.intersects(&content_mask).then(|| {
+            max_glyph_bounds.intersects_f32(&content_mask).then(|| {
                 let paint_y = (row_y + baseline_offset.y) + glyph.position_y;
                 (&mut glyph.glyph, paint_y)
             })

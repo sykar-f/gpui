@@ -3042,7 +3042,7 @@ impl ContentMask<Pixels> {
 
     /// Intersect the content mask with the given content mask.
     pub fn intersect(&self, other: &Self) -> Self {
-        let bounds = self.bounds.intersect(&other.bounds);
+        let bounds = self.bounds.intersect_f32(&other.bounds);
         ContentMask { bounds }
     }
 }

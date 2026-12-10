@@ -390,7 +390,7 @@ impl Scene {
         let mut max_shared_kind = PrimitiveKind::NativeView;
         for primitive in &primitives {
             let kind = primitive.kind();
-            bounds = bounds.join(&primitive.clipped_bounds());
+            bounds = bounds.join_f32(&primitive.clipped_bounds());
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
@@ -414,7 +414,7 @@ impl Scene {
     #[inline(always)]
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
-        if clipped_bounds.is_empty() {
+        if clipped_bounds.is_empty_f32() {
             return false;
         }
 
@@ -422,7 +422,7 @@ impl Scene {
         if let Some(&layer) = self.layer_stack.last()
             && let Some(layer) = self.layers.get_mut(layer)
         {
-            layer.bounds = layer.bounds.join(&clipped_bounds);
+            layer.bounds = layer.bounds.join_f32(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
@@ -511,11 +511,11 @@ impl Scene {
         let clipped_bounds = sprite
             .transformation()
             .transform_bounds(*sprite.bounds())
-            .intersect(&sprite.content_mask().bounds);
-        if clipped_bounds.is_empty() {
+            .intersect_f32(&sprite.content_mask().bounds);
+        if clipped_bounds.is_empty_f32() {
             return;
         }
-        layer.bounds = layer.bounds.join(&clipped_bounds);
+        layer.bounds = layer.bounds.join_f32(&clipped_bounds);
         layer.max_kind = layer.max_kind.max(S::KIND);
         layer.max_shared_kind = layer.max_shared_kind.min(S::KIND.max_shared_kind());
         self.paint_operations
@@ -1134,7 +1134,7 @@ impl Primitive {
     fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
         self.transformation()
             .transform_bounds(*self.bounds())
-            .intersect(&self.content_mask().bounds)
+            .intersect_f32(&self.content_mask().bounds)
     }
 
     #[inline(always)]
