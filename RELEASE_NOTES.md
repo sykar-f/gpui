@@ -44,23 +44,19 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
-- gpui: `swap_rgba_pa_to_bgra_pixels` converts a whole buffer of premultiplied RGBA pixels to straight-alpha BGRA with the results of `swap_rgba_pa_to_bgra`, several times faster than calling it per pixel.
+- gpui: `swap_rgba_pa_to_bgra_pixels` converts a whole buffer of premultiplied RGBA pixels to straight-alpha BGRA with the results of `swap_rgba_pa_to_bgra`; it works a whole pixel at a time, which compilers vectorize, where a loop over `swap_rgba_pa_to_bgra` works byte by byte.
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui: `BenchWindowContext::simulate_presentation_request` asks a benchmark window to present its last frame again, as the platform does when the window is exposed, so benchmarks can measure frames that present without drawing.
 - gpui: `Scene::contents_id` identifies the primitives of a scene a window finished drawing, so a renderer asked to draw the same scene again can reuse what it uploaded for it. Scenes built outside a window have none. The id doesn't cover the sprites listed by `Scene::animated_sprites`, which the window moves before each present.
 - gpui: `RenderImage::pixels` returns the BGRA pixels of a frame for every kind of image.
-
 
 ### Changed
 
 - gpui: `Keymap` looks bindings up by the first keystroke of their sequence instead of visiting every binding on each key press, so resolving a key no longer costs time proportional to the size of the keymap (about 3000 bindings: a key matching nothing takes 0.4% of the instructions, one with bindings about a tenth). Results and their order are unchanged.
 - gpui: Cloning a `KeyContext` no longer copies its entries: clones share them until one is changed, which makes resolving a key press (it clones the contexts on the path to the focused element, and again for keystroke observers) 17 to 34% cheaper once the lookup itself is fast.
 - gpui_platform_apple: Loading a font family, as when text is first drawn in the system font, applies its OpenType features and fallbacks to a face only when the face is first used instead of to all of its faces (twenty-nine for the system font), about half the instructions. Which face a request resolves to is unchanged.
-
 - gpui_platform_apple: Rasterizing an emoji that is not in the atlas yet converts its pixels to BGRA a word at a time instead of one at a time.
-
 - gpui_platform_apple: Rasterizing a glyph that is not in the atlas yet takes about a third fewer instructions: the sized `CTFont` it draws with is kept for the next glyph of the same font and size instead of being made again.
-
 - gpui_renderer_wgpu: A window that presents its last frame again without drawing, as on an expose or for a second after fast input, no longer writes the frame's instances again or creates their bind groups; scenes with animated SVGs are still written on every present.
 - gpui_platform_apple: A window that presents its last frame again without drawing, as on an expose, for a second after fast input, or while an SVG turns with a timed transformation, no longer writes the frame's primitives into a GPU buffer again: the Metal renderer keeps the instance buffer of the last scene each window drew, one buffer per window (and the smaller ones a frame filled before it outgrew them, about as much again), until the window draws a different scene.
 - gpui_platform_linux: No longer depends on `smol`, and `gpui`'s `hot-reload` feature uses `async-io` directly instead of `smol`. The Linux sleep and wake listener now runs on GPUI's background executor instead of smol's global executor. ([#297](https://github.com/zed-industries/gpui/pull/297))
@@ -84,7 +80,6 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Flushing effects no longer takes two write locks before each effect to look for dropped entities and focus handles when none were dropped.
 - gpui: `BackgroundExecutor::timer` no longer dispatches a wrapping task to the background threads twice per timer: awaiting 100 short timers takes about 40% fewer instructions. Under a test dispatcher, timers are spawned as before.
 - gpui: A frame request to a window with nothing to draw, present or release no longer updates the App: an idle display-link or frame-timer tick costs about half as many instructions.
-
 - gpui: A line wrapped at more than one width runs the Unicode line breaker once: its break opportunities are kept with the cached line from its second wrap on.
 - gpui: `StyledText` with highlights builds its text runs only when the text is measured, so highlighted text that did not change no longer rebuilds and compares them every frame.
 - gpui: A `div` without hover, active, focus or group styles computes its style once per frame instead of once in each of its three phases.
@@ -120,8 +115,6 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: A window's frame and scene buffers (paint operations and primitives, hitboxes, listeners, element states, and the bounds and dispatch trees) give back what a spike made them grow by the same rule. A window that painted 3000 table rows for five frames and then 30 keeps 20 MiB of allocations instead of 40 MiB (13 MiB before the spike).
 - gpui: A window's atlas no longer keeps the glyph and SVG tiles of every font and icon size it ever drew while the scale factor stays the same: once a window has added 32 MiB of them beyond those of what it showed when it last removed them, it removes them all at its next full refresh and rasterizes again those it still paints. A window whose visible glyphs and SVGs alone take more than 32 MiB, such as a full-window `svg()` on a large display, does not remove them again in every frame.
 
-
-
 ### Fixed
 
 - gpui: A cached view that reads an entity during its draw without observing it, or whose deferred elements read it, is drawn again when that entity is notified, instead of showing it as it was until the view itself or a view inside it is notified. `App::is_read_without_view` now returns `true` only while a window that read the entity is being updated, since notifying it redraws its readers otherwise.
@@ -136,7 +129,6 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Images laid out during prepaint below an `image_cache` element, such as in a cached view or a list item, are laid out with the image that cache loads, instead of with one loaded a second time through the global asset cache, which laid out an image without an explicit size at zero size until that load finished, or for good if it failed.
 - gpui: A cached view below an `image_cache` element is drawn again when the element is given another image cache, instead of keeping the images the previous cache loaded until the view is notified.
 - gpui: In debug builds, hovering the label of a `.debug()` div with the secondary modifier held no longer panics when the div is drawn without a view around it, as with `VisualTestContext::draw` in tests.
-
 - gpui_platform_linux: Wayland layer-shell windows keep explicitly requested dimensions and use compositor suggestions only for dimensions requested as zero.
 - gpui: `#[gpui::bench]`, `bench_group!`, and `bench_main!` reach Criterion through gpui, so a benchmark crate no longer needs its own `criterion` dependency to use them. ([#286](https://github.com/zed-industries/gpui/pull/286))
 - gpui: `actions!` and the code generated by gpui's derive and attribute macros name gpui by absolute path, so a local item called `gpui` no longer breaks them. ([#286](https://github.com/zed-industries/gpui/pull/286))
