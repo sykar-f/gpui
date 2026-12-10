@@ -22,6 +22,10 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
     height: DevicePixels(16384),
 };
 
+/// A packed page's texture starts at this size in each dimension and doubles, up to
+/// `DEFAULT_ATLAS_SIZE`, as tiles are placed further from its origin.
+const MIN_PACKED_TEXTURE_EXTENT: i32 = 128;
+
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
@@ -260,6 +264,33 @@ impl MetalAtlasTextures {
         texture_kind: AtlasTextureKind,
         is_image: bool,
     ) -> Result<AtlasTile> {
+        let tile = self.allocate_tile(size, texture_kind, is_image)?;
+        let device = &self.device;
+        let supports_shared_storage = self.supports_shared_storage;
+        let textures = match texture_kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => unreachable!(),
+        };
+        let texture = textures
+            .textures
+            .get_mut(tile.texture_id.index as usize)
+            .and_then(Option::as_mut)
+            .context("looking up allocated atlas texture")?;
+        if let Err(error) = texture.cover(&tile.bounds, device, supports_shared_storage) {
+            texture.deallocate_tile(tile.tile_id);
+            texture.decrement_ref_count();
+            return Err(error);
+        }
+        Ok(tile)
+    }
+
+    fn allocate_tile(
+        &mut self,
+        size: Size<DevicePixels>,
+        texture_kind: AtlasTextureKind,
+        is_image: bool,
+    ) -> Result<AtlasTile> {
         ensure!(
             size.width.0 > 0
                 && size.height.0 > 0
@@ -301,45 +332,18 @@ impl MetalAtlasTextures {
         } else {
             DEFAULT_ATLAS_SIZE
         };
-        let texture_descriptor = MTLTextureDescriptor::new();
-        // SAFETY: Both dimensions are clamped to the existing 1024..=16384 atlas size limits.
-        unsafe {
-            texture_descriptor.setWidth(size.width.0 as usize);
-            texture_descriptor.setHeight(size.height.0 as usize);
-        }
-        let pixel_format;
-        let usage;
-        let bytes_per_pixel;
-        match kind {
-            AtlasTextureKind::Monochrome => {
-                pixel_format = MTLPixelFormat::A8Unorm;
-                usage = MTLTextureUsage::ShaderRead;
-                bytes_per_pixel = 1usize;
-            }
-            AtlasTextureKind::Polychrome => {
-                pixel_format = MTLPixelFormat::BGRA8Unorm;
-                usage = MTLTextureUsage::ShaderRead;
-                bytes_per_pixel = 4usize;
-            }
-            AtlasTextureKind::Subpixel => unreachable!(),
-        }
-        let pixel_bytes = (size.width.0 as usize)
-            .saturating_mul(size.height.0 as usize)
-            .saturating_mul(bytes_per_pixel);
-        texture_descriptor.setPixelFormat(pixel_format);
-        texture_descriptor.setUsage(usage);
-        // Shared memory mode can be used only on Apple GPU families
-        // https://developer.apple.com/documentation/metal/mtlresourceoptions/storagemodeshared
-        texture_descriptor.setStorageMode(if self.supports_shared_storage {
-            MTLStorageMode::Shared
+        // A packed page's allocator places tiles in the whole page, but its texture only
+        // covers the tiles placed so far (see `MetalAtlasTexture::cover`).
+        let extent = if dedicated {
+            size
         } else {
-            MTLStorageMode::Managed
-        });
-        let metal_texture = self
-            .device
-            .newTextureWithDescriptor(&texture_descriptor)
-            .context("allocating atlas texture")?;
-        let byte_size = metal_texture.allocatedSize().max(pixel_bytes);
+            Size {
+                width: DevicePixels(MIN_PACKED_TEXTURE_EXTENT),
+                height: DevicePixels(MIN_PACKED_TEXTURE_EXTENT),
+            }
+        };
+        let (metal_texture, byte_size) =
+            new_atlas_texture(&self.device, self.supports_shared_storage, kind, extent)?;
 
         let texture_list = match kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -366,6 +370,7 @@ impl MetalAtlasTextures {
             is_image,
             byte_size,
             allocator: AtlasAllocator::new(size_to_etagere(size)),
+            page_size: size,
             metal_texture,
             live_atlas_keys: 0,
             allocated_tiles: 0,
@@ -391,6 +396,9 @@ struct MetalAtlasTexture {
     is_image: bool,
     byte_size: usize,
     allocator: AtlasAllocator,
+    /// The size the allocator places tiles in. The texture can be smaller: it covers the
+    /// tiles placed so far and grows as they reach its edge.
+    page_size: Size<DevicePixels>,
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     live_atlas_keys: u32,
     allocated_tiles: u32,
@@ -414,6 +422,78 @@ impl MetalAtlasTexture {
         self.live_atlas_keys += 1;
         self.allocated_tiles += 1;
         Some(tile)
+    }
+
+    /// Grows the texture, keeping its contents, until it covers `bounds` and the texel row and
+    /// column after them, which the GPU's linear filter can read at a tile's edge. A tile in
+    /// a page that was 1024x1024 from the start had zeroed or other tiles' texels there, and
+    /// still has.
+    fn cover(
+        &mut self,
+        bounds: &Bounds<DevicePixels>,
+        device: &ProtocolObject<dyn MTLDevice>,
+        supports_shared_storage: bool,
+    ) -> Result<()> {
+        let width = self.metal_texture.width() as i32;
+        let height = self.metal_texture.height() as i32;
+        let grown = |extent: i32, end: i32, page: i32| {
+            if end < extent || extent >= page {
+                extent
+            } else {
+                ((end + 1) as u32).next_power_of_two().min(page as u32) as i32
+            }
+        };
+        let extent = Size {
+            width: DevicePixels(grown(
+                width,
+                bounds.origin.x.0 + bounds.size.width.0,
+                self.page_size.width.0,
+            )),
+            height: DevicePixels(grown(
+                height,
+                bounds.origin.y.0 + bounds.size.height.0,
+                self.page_size.height.0,
+            )),
+        };
+        if extent.width.0 == width && extent.height.0 == height {
+            return Ok(());
+        }
+
+        let (metal_texture, byte_size) =
+            new_atlas_texture(device, supports_shared_storage, self.id.kind, extent)?;
+        let bytes_per_row = width as usize * bytes_per_pixel(self.id.kind);
+        let mut pixels = vec![0u8; bytes_per_row * height as usize];
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width: width as usize,
+                height: height as usize,
+                depth: 1,
+            },
+        };
+        // SAFETY: `pixels` holds exactly `height` rows of `bytes_per_row` bytes, the region lies
+        // within both CPU-accessible textures (the new one is at least as large), and both
+        // copies are synchronous. Only the CPU writes atlas textures, so the old texture's CPU
+        // contents are current even with managed storage.
+        unsafe {
+            self.metal_texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::from(pixels.as_mut_slice()).cast(),
+                bytes_per_row,
+                region,
+                0,
+            );
+            metal_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region,
+                0,
+                NonNull::from(pixels.as_slice()).cast(),
+                bytes_per_row,
+            );
+        }
+        // Frames already encoded keep the old texture alive until they complete; later frames
+        // look the texture up by id and find this one, with the same tiles at the same texels.
+        self.metal_texture = metal_texture;
+        self.byte_size = byte_size;
+        Ok(())
     }
 
     fn deallocate_tile(&mut self, tile_id: TileId) {
@@ -470,6 +550,50 @@ impl MetalAtlasTexture {
     fn is_unreferenced(&mut self) -> bool {
         self.live_atlas_keys == 0
     }
+}
+
+fn bytes_per_pixel(kind: AtlasTextureKind) -> usize {
+    match kind {
+        AtlasTextureKind::Monochrome => 1,
+        AtlasTextureKind::Polychrome => 4,
+        AtlasTextureKind::Subpixel => unreachable!(),
+    }
+}
+
+fn new_atlas_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    supports_shared_storage: bool,
+    kind: AtlasTextureKind,
+    size: Size<DevicePixels>,
+) -> Result<(Retained<ProtocolObject<dyn MTLTexture>>, usize)> {
+    let texture_descriptor = MTLTextureDescriptor::new();
+    // SAFETY: Both dimensions are positive and clamped to the 16384 atlas size limit.
+    unsafe {
+        texture_descriptor.setWidth(size.width.0 as usize);
+        texture_descriptor.setHeight(size.height.0 as usize);
+    }
+    let pixel_format = match kind {
+        AtlasTextureKind::Monochrome => MTLPixelFormat::A8Unorm,
+        AtlasTextureKind::Polychrome => MTLPixelFormat::BGRA8Unorm,
+        AtlasTextureKind::Subpixel => unreachable!(),
+    };
+    let pixel_bytes = (size.width.0 as usize)
+        .saturating_mul(size.height.0 as usize)
+        .saturating_mul(bytes_per_pixel(kind));
+    texture_descriptor.setPixelFormat(pixel_format);
+    texture_descriptor.setUsage(MTLTextureUsage::ShaderRead);
+    // Shared memory mode can be used only on Apple GPU families
+    // https://developer.apple.com/documentation/metal/mtlresourceoptions/storagemodeshared
+    texture_descriptor.setStorageMode(if supports_shared_storage {
+        MTLStorageMode::Shared
+    } else {
+        MTLStorageMode::Managed
+    });
+    let metal_texture = device
+        .newTextureWithDescriptor(&texture_descriptor)
+        .context("allocating atlas texture")?;
+    let byte_size = metal_texture.allocatedSize().max(pixel_bytes);
+    Ok((metal_texture, byte_size))
 }
 
 struct AtlasUpload<'a> {
@@ -925,6 +1049,67 @@ mod tests {
             .filter(|slot| slot.is_some())
             .count();
         assert_eq!(live_polychrome_textures, 1);
+    }
+
+    #[test]
+    fn test_packed_texture_grows_to_cover_tiles_and_keeps_their_pixels() -> Result<()> {
+        let Some(atlas) = create_atlas() else {
+            return Ok(());
+        };
+        let tile_size = size(DevicePixels(40), DevicePixels(40));
+        let mut tiles = Vec::new();
+        for index in 0..60u8 {
+            // Images go to polychrome (BGRA) pages.
+            let pixels = vec![index + 1; 40 * 40 * 4];
+            let tile = atlas
+                .get_or_insert_with(make_image_key(index as usize, 0), &mut || {
+                    Ok(Some((tile_size, Cow::Owned(pixels.clone()))))
+                })?
+                .expect("tile");
+            tiles.push((tile, index + 1));
+        }
+
+        let state = atlas.state.lock();
+        // Every tile is in one packed page, whose texture grew from its initial extent.
+        let texture_id = tiles[0].0.texture_id;
+        assert!(tiles.iter().all(|(tile, _)| tile.texture_id == texture_id));
+        let texture = state.backend.texture(texture_id).expect("texture");
+        let width = texture.metal_texture.width();
+        let height = texture.metal_texture.height();
+        assert!(width > MIN_PACKED_TEXTURE_EXTENT as usize || height > MIN_PACKED_TEXTURE_EXTENT as usize);
+        assert!(width <= DEFAULT_ATLAS_SIZE.width.0 as usize);
+        assert!(height <= DEFAULT_ATLAS_SIZE.height.0 as usize);
+        assert_eq!(texture.byte_size, state.texture_bytes(texture_id));
+        for (tile, value) in &tiles {
+            let bounds = tile.bounds;
+            assert!(((bounds.origin.x.0 + bounds.size.width.0) as usize) < width);
+            assert!(((bounds.origin.y.0 + bounds.size.height.0) as usize) < height);
+            let mut actual = vec![0u8; 40 * 40 * 4];
+            // SAFETY: The buffer holds the 40x40 BGRA region, which lies within the texture.
+            unsafe {
+                texture
+                    .metal_texture
+                    .getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                        NonNull::from(actual.as_mut_slice()).cast(),
+                        40 * 4,
+                        MTLRegion {
+                            origin: MTLOrigin {
+                                x: bounds.origin.x.0 as usize,
+                                y: bounds.origin.y.0 as usize,
+                                z: 0,
+                            },
+                            size: MTLSize {
+                                width: 40,
+                                height: 40,
+                                depth: 1,
+                            },
+                        },
+                        0,
+                    );
+            }
+            assert!(actual.iter().all(|pixel| pixel == value));
+        }
+        Ok(())
     }
 
     fn create_atlas() -> Option<MetalAtlas> {

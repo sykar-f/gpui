@@ -84,6 +84,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_macos: Opening a window no longer makes AppKit build its tab bar controller until window tabbing is in use (a window with a tabbing identifier, a tab command, or restored window state), which saves about 15 ms of main-thread time before the first frame.
 - gpui_platform_apple: All windows and headless renderers of a process share one Metal device, shader library and set of render pipelines, built once instead of once per window. On macOS they are built on a background queue while the application launches, which takes about 10 ms of main-thread time off the first frame.
 - gpui_platform_apple: Metal instance buffers start at 64 KiB instead of 2 MiB, and are halved after 120 frames in a row that used at most a quarter of them, so a spike no longer keeps their memory for the life of the application.
+- gpui_platform_apple: A sprite atlas page's texture starts at 128x128 and grows with the tiles placed in it, up to 1024x1024, instead of taking 1 MiB (monochrome) or 4 MiB (color) from its first tile. Filling a new page costs a few texture copies.
 
 
 ### Fixed
