@@ -21,7 +21,9 @@
 //! long paragraph, whose cost grows with the paragraph), hovering,
 //! drag-resizing the window, and zooming the font size. The `-nested` variants of the
 //! cursor blink and typing frames also cache the tab bar and the editor inside the
-//! cached pane, to show what nested cached views save. Two more measure frames that
+//! cached pane, to show what nested cached views save; `pane-replay-nested` alternates
+//! a frame that replays the panes with one that draws a pane again, so the cached views
+//! inside it are reused from where the replay put them. Two more measure frames that
 //! present without drawing: the platform asking for the last frame again
 //! (`present-only`), and a spinning icon in the status bar, which the window moves in
 //! the scene it already has (`spinner`).
@@ -1829,6 +1831,11 @@ enum Scenario {
     CursorBlinkNested,
     /// `Typing` with the tab bar and the editor cached inside the cached pane.
     TypingNested,
+    /// With the tab bar and the editor cached inside the cached panes, a frame that
+    /// draws the workspace again and replays the panes, then one that draws the first
+    /// pane again, which reuses its clean tab bar and editor from where the replay put
+    /// them.
+    PaneReplayNested,
     EditorScroll,
     ProjectPanelNavigation,
     AgentStreaming,
@@ -1852,6 +1859,7 @@ impl fmt::Display for Scenario {
             Scenario::Typing => "typing",
             Scenario::CursorBlinkNested => "cursor-blink-nested",
             Scenario::TypingNested => "typing-nested",
+            Scenario::PaneReplayNested => "pane-replay-nested",
             Scenario::EditorScroll => "editor-scroll",
             Scenario::ProjectPanelNavigation => "project-panel-navigation",
             Scenario::AgentStreaming => "agent-streaming",
@@ -1874,6 +1882,7 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::Typing,
         Scenario::CursorBlinkNested,
         Scenario::TypingNested,
+        Scenario::PaneReplayNested,
         Scenario::EditorScroll,
         Scenario::ProjectPanelNavigation,
         Scenario::AgentStreaming,
@@ -2031,7 +2040,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     let workspace = window.update(|window, cx| window.replace_root(cx, |_, cx| Workspace::new(cx)));
     if matches!(
         scenario,
-        Scenario::CursorBlinkNested | Scenario::TypingNested
+        Scenario::CursorBlinkNested | Scenario::TypingNested | Scenario::PaneReplayNested
     ) {
         window.update(|_, cx| workspace.update(cx, Workspace::nest_cached_views));
     }
@@ -2168,6 +2177,17 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
                 cx.notify();
             })
         }
+        Scenario::PaneReplayNested => {
+            cx.bench_renderer(workspace.clone(), |workspace, window, cx| {
+                step += 1;
+                digest_scene(scenario, step, window);
+                if step.is_multiple_of(2) {
+                    workspace.panes[0].update(cx, |_, cx| cx.notify());
+                } else {
+                    cx.notify();
+                }
+            })
+        }
         Scenario::EditorScroll => cx.bench_renderer(editor.clone(), |editor, window, cx| {
             step += 1;
             digest_scene(scenario, step, window);
@@ -2270,6 +2290,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             Scenario::FullRefresh
             | Scenario::CursorBlink
             | Scenario::CursorBlinkNested
+            | Scenario::PaneReplayNested
             | Scenario::Hover => step,
             Scenario::PresentOnly | Scenario::Spinner => {
                 // These frames must present the scene they have, not draw a new one.
