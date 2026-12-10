@@ -2142,14 +2142,13 @@ impl Div {
     }
 }
 
-/// A frame state for a `Div` element, which contains layout IDs for its children.
+/// A frame state for a `Div` element, which holds the layout ID of the `Div`.
 ///
-/// This struct is used internally by the `Div` element to manage the layout state of its children
-/// during the UI update cycle. It holds a small vector of `LayoutId` values, each corresponding to
-/// a child element of the `Div`. These IDs are used to query the layout engine for the computed
-/// bounds of the children after the layout phase is complete.
+/// The layout node keeps the layout IDs of the `Div`'s children for the frame, which the
+/// `Div` reads in prepaint to get its children's bounds, rather than keeping a list of
+/// them itself.
 pub struct DivFrameState {
-    child_layout_ids: SmallVec<[LayoutId; 2]>,
+    layout_id: LayoutId,
 }
 
 /// Interactivity state displayed an manipulated in the inspector.
@@ -2242,7 +2241,6 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut child_layout_ids = SmallVec::new();
         let image_cache = self
             .image_cache
             .as_mut()
@@ -2258,23 +2256,18 @@ impl Element for Div {
                 cx,
                 |style, shared_text_style, refinement, window, cx| {
                     window.with_shared_text_style(&style.text, shared_text_style, |window| {
-                        child_layout_ids = self
-                            .children
-                            .iter_mut()
-                            .map(|child| child.request_layout(window, cx))
-                            .collect::<SmallVec<_>>();
-                        window.request_refined_layout(
-                            style,
-                            refinement,
-                            child_layout_ids.iter().copied(),
-                            cx,
-                        )
+                        let start = cx.layout_id_buffer.len();
+                        for child in &mut self.children {
+                            let child_layout_id = child.request_layout(window, cx);
+                            cx.layout_id_buffer.push(child_layout_id);
+                        }
+                        window.request_layout_with_pushed_children(style, refinement, start, cx)
                     })
                 },
             )
         });
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (layout_id, DivFrameState { layout_id })
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -2292,9 +2285,11 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
+        let layout_id = request_layout.layout_id;
+        let child_count = window.layout_child_count(layout_id);
         let has_prepaint_listener = self.prepaint_listener.is_some();
         let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
-            request_layout.child_layout_ids.len()
+            child_count
         } else {
             0
         });
@@ -2304,21 +2299,21 @@ impl Element for Div {
         if let Some(handle) = self.interactivity.scroll_anchor.as_ref() {
             *handle.last_origin.borrow_mut() = bounds.origin - window.element_offset();
         }
-        let content_size = if request_layout.child_layout_ids.is_empty() {
+        let content_size = if child_count == 0 {
             bounds.size
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             let mut state = scroll_handle.0.borrow_mut();
-            state.child_bounds = Vec::with_capacity(request_layout.child_layout_ids.len());
-            for child_layout_id in &request_layout.child_layout_ids {
-                let child_bounds = window.layout_bounds(*child_layout_id);
+            state.child_bounds = Vec::with_capacity(child_count);
+            for index in 0..child_count {
+                let child_bounds = window.layout_bounds(window.layout_child(layout_id, index));
                 child_min = child_min.min(&child_bounds.origin);
                 child_max = child_max.max(&child_bounds.bottom_right());
                 state.child_bounds.push(child_bounds);
             }
             (child_max - child_min).into()
         } else {
-            for child_layout_id in &request_layout.child_layout_ids {
-                let child_bounds = window.layout_bounds(*child_layout_id);
+            for index in 0..child_count {
+                let child_bounds = window.layout_bounds(window.layout_child(layout_id, index));
                 child_min = child_min.min(&child_bounds.origin);
                 child_max = child_max.max(&child_bounds.bottom_right());
 

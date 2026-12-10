@@ -6570,22 +6570,54 @@ impl Window {
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
+        let start = cx.layout_id_buffer.len();
+        cx.layout_id_buffer.extend(children);
+        self.request_layout_with_pushed_children(style, refinement, start, cx)
+    }
+
+    /// Like [`Self::request_refined_layout`], with the children's layout ids pushed to
+    /// `cx.layout_id_buffer` after its first `start` ids, which it is truncated back to.
+    /// Requests nested between the pushes take their children from above them in turn,
+    /// so a parent can push each child's id as the child returns it, without a list of
+    /// its own.
+    #[must_use]
+    pub(crate) fn request_layout_with_pushed_children(
+        &mut self,
+        style: &Style,
+        refinement: Option<&StyleRefinement>,
+        start: usize,
+        cx: &mut App,
+    ) -> LayoutId {
         self.invalidator.debug_assert_prepaint();
 
-        cx.layout_id_buffer.clear();
-        cx.layout_id_buffer.extend(children);
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
 
         let scope = self.layout_scope();
-        self.layout_engine.as_mut().unwrap().request_layout(
+        let layout_id = self.layout_engine.as_mut().unwrap().request_layout(
             scope,
             style,
             refinement,
             rem_size,
             scale_factor,
-            &cx.layout_id_buffer,
-        )
+            &cx.layout_id_buffer[start..],
+        );
+        cx.layout_id_buffer.truncate(start);
+        layout_id
+    }
+
+    /// How many children the layout node requested this frame has: the ones it was
+    /// requested with.
+    pub(crate) fn layout_child_count(&self, layout_id: LayoutId) -> usize {
+        self.layout_engine.as_ref().unwrap().child_count(layout_id)
+    }
+
+    /// The `index`th child the layout node was requested with this frame.
+    pub(crate) fn layout_child(&self, layout_id: LayoutId, index: usize) -> LayoutId {
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .child_at_index(layout_id, index)
     }
 
     /// Add a node to the layout tree for the current frame. Instead of taking a `Style` and children,

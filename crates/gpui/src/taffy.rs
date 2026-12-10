@@ -373,6 +373,17 @@ impl TaffyLayoutEngine {
         self.cache.scale_factor = Some(scale_factor);
     }
 
+    pub(crate) fn child_count(&self, id: LayoutId) -> usize {
+        self.taffy.child_count(id.0)
+    }
+
+    pub(crate) fn child_at_index(&self, id: LayoutId, index: usize) -> LayoutId {
+        self.taffy
+            .child_at_index(id.0, index)
+            .expect(EXPECT_MESSAGE)
+            .into()
+    }
+
     #[cfg(test)]
     pub(crate) fn node_count(&self) -> usize {
         self.taffy.total_node_count()

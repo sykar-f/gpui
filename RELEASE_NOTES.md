@@ -78,6 +78,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: A hitbox is clipped to its content mask once, when it is inserted, instead of on every mouse event.
 - gpui: A `div` without hover, active, focus or group styles tells whether its layout node's style changed by comparing the layout fields of its style refinement, mostly unset, instead of those of its resolved style.
 - gpui: Text leaves tell their layout node that their style is the default one, which the node matches without comparing any field.
+- gpui: A `div` reads its children's layout ids back from its layout node in prepaint instead of keeping a list of them, which allocated every frame for divs with more than two children.
 
 
 ### Fixed
