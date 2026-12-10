@@ -65,6 +65,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "memory_footprint"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "primitives"
 harness = false
 required-features = ["bench-support"]
