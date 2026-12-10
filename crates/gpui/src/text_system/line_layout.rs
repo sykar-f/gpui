@@ -893,10 +893,11 @@ struct CachedLine {
 
 /// What the wraps of a long line can go on from.
 struct GrownLine {
-    /// Whether the line's text was new when the line was first wrapped, so that lines that
-    /// grow from it can go on from its wraps. A line wrapped again, as when the window is
-    /// resized, doesn't keep its wraps.
-    new_text: bool,
+    /// The frame the line was first wrapped in, if its text wasn't among the recent texts
+    /// then. Only the wraps made in that frame are kept, for the lines that grow from it in
+    /// the next frames: a line wrapped again in a later frame, as when a pane is resized,
+    /// keeps none, so that it can't take the place of a streamed paragraph's wrap.
+    new_in_frame: Option<u32>,
     /// The text of a line wrapped recently that the line's text extends.
     grown_from: Option<GrownFrom>,
     /// The layout of that line, and whether the glyphs of both are the same up to
@@ -938,13 +939,23 @@ impl CachedLine {
         let grown = text.len() >= MIN_GROWN_LINE_LEN;
         let in_scratch = std::ptr::eq(break_indices_line.as_ptr(), Arc::as_ptr(&self.layout));
         if !in_scratch && self.wrap_break_indices.is_none() {
-            if grown {
+            if grown && self.grown.is_none() {
                 let (text_breaks, new_text) = text_breaks.find(text);
                 self.grown = Some(Box::new(GrownLine {
-                    new_text,
+                    new_in_frame: new_text.then_some(recent_wraps.frame),
                     grown_from: text_breaks.grown_from.clone(),
                     compared_with: None,
                 }));
+                self.layout.wrap_break_indices(
+                    text,
+                    text_breaks.breaks.iter().map(|&index| index as usize),
+                    glyph_starts,
+                    break_indices,
+                );
+            } else if let Some(text_breaks) = text_breaks.get(text).filter(|_| grown) {
+                // A long line wrapped before is wrapped again at another width: it takes its
+                // text's break opportunities if they are still kept, but doesn't make its
+                // text a recent one, which could push out a streamed paragraph's.
                 self.layout.wrap_break_indices(
                     text,
                     text_breaks.breaks.iter().map(|&index| index as usize),
@@ -1019,7 +1030,7 @@ impl CachedLine {
             resume_from.map(|(wrap_ix, resume)| (&*recent_wraps.wraps[wrap_ix].boundaries, resume)),
             &mut resumes,
         );
-        if grown.new_text {
+        if grown.new_in_frame == Some(recent_wraps.frame) {
             let replaces = resume_from.map(|(wrap_ix, _)| wrap_ix);
             recent_wraps.insert(
                 RecentWrap {
@@ -1074,6 +1085,8 @@ const MAX_RECENT_WRAPS: usize = 4;
 #[derive(Default)]
 struct RecentWraps {
     wraps: SmallVec<[RecentWrap; MAX_RECENT_WRAPS]>,
+    /// Counts frames, to tell which lines were first wrapped in this one.
+    frame: u32,
 }
 
 struct RecentWrap {
@@ -1113,6 +1126,7 @@ impl RecentWraps {
             wrap.age += 1;
             wrap.age <= MAX_TEXT_BREAKS_AGE
         });
+        self.frame = self.frame.wrapping_add(1);
     }
 }
 
@@ -1205,6 +1219,11 @@ impl RecentTextBreaks {
         let text_breaks = &mut self.texts[index];
         text_breaks.age = 0;
         (text_breaks, new_text)
+    }
+
+    /// The kept line break opportunities in `text`, if any, without making it a recent text.
+    fn get(&self, text: &str) -> Option<&TextBreaks> {
+        self.texts.iter().find(|recent| recent.text == text)
     }
 
     /// The longest of the texts that `text` extends.
@@ -2519,6 +2538,70 @@ mod tests {
         for (frame, (resumed, from_the_start)) in resumed.iter().zip(&from_the_start).enumerate() {
             assert_eq!(resumed, from_the_start, "frame {frame}");
         }
+    }
+
+    /// Long texts wrapped in an earlier frame and wrapped again at another width, as a
+    /// pane being resized wraps them, keep none of those wraps, so they don't take the
+    /// place of the last wrap of a paragraph streamed at a width that didn't change, which
+    /// its next frame goes on from.
+    #[test]
+    fn test_texts_wrapped_again_keep_out_of_the_recent_wraps() {
+        let runs = |text: &str| {
+            [FontRun {
+                len: text.len(),
+                font_id: FontId(0),
+            }]
+        };
+        let others = (0..MAX_RECENT_WRAPS)
+            .map(|ix| format!("Paragraph {ix} that the pane shows. ").repeat(10))
+            .collect::<Vec<_>>();
+        assert!(others[0].len() >= MIN_GROWN_LINE_LEN);
+        // How many of a streamed paragraph's wraps go on from the last frame's.
+        let resumes = |resized: bool| {
+            let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+            let mut streamed = "Lorem ipsum dolor sit amet ".repeat(12);
+            WRAP_RESUMES.set(0);
+            for frame in 0..12 {
+                // The pane is resized from the fourth frame on.
+                let pane_width = if resized && frame >= 3 {
+                    px(200. + frame as f32)
+                } else {
+                    px(200.)
+                };
+                for text in &others {
+                    cache.layout_wrapped_line(
+                        text.as_str(),
+                        px(14.),
+                        &runs(text),
+                        Some(pane_width),
+                        None,
+                    );
+                }
+                streamed.push_str(" word");
+                cache.layout_wrapped_line(
+                    streamed.as_str(),
+                    px(14.),
+                    &runs(&streamed),
+                    Some(px(300.)),
+                    None,
+                );
+                if frame >= 3 {
+                    let scratch = cache.wrap_scratch.borrow();
+                    let kept = scratch
+                        .recent_wraps
+                        .wraps
+                        .iter()
+                        .filter(|wrap| others.iter().any(|text| wrap.text == text.as_str()))
+                        .count();
+                    assert_eq!(kept, 0, "frame {frame}, resized: {resized}");
+                }
+                cache.finish_frame();
+            }
+            WRAP_RESUMES.get()
+        };
+        let still = resumes(false);
+        assert!(still > 4, "{still} wraps resumed");
+        assert_eq!(resumes(true), still);
     }
 
     #[test]
