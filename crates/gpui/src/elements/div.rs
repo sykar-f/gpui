@@ -2102,7 +2102,7 @@ pub struct Div {
     // Kept out of line because builder methods move the `Div` by value on every call,
     // and `Interactivity` is over a kilobyte.
     interactivity: InteractivityBox,
-    children: SmallVec<[StackSafe<AnyElement>; 2]>,
+    children: SmallVec<[StackSafe<AnyElement>; DIV_INLINE_CHILDREN]>,
     prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
     image_cache: Option<Box<dyn ImageCacheProvider>>,
     prepaint_order_fn: Option<Box<dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>>>,
@@ -2179,12 +2179,84 @@ impl InteractiveElement for Div {
 
 impl ParentElement for Div {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        #[cfg(feature = "stacker")]
-        self.children
-            .extend(elements.into_iter().map(StackSafe::new));
-        #[cfg(not(feature = "stacker"))]
-        self.children.extend(elements);
+        for element in elements {
+            if self.children.len() == DIV_INLINE_CHILDREN && !self.children.spilled() {
+                self.move_children_to_pooled_vec();
+            }
+            #[cfg(feature = "stacker")]
+            self.children.push(StackSafe::new(element));
+            #[cfg(not(feature = "stacker"))]
+            self.children.push(element);
+        }
     }
+}
+
+impl Div {
+    /// Moves the children into a vector from the per-thread pool, before a child that
+    /// wouldn't fit inline, so that the div doesn't allocate and grow one every frame.
+    #[cold]
+    #[inline(never)]
+    fn move_children_to_pooled_vec(&mut self) {
+        let mut children = pooled_children_vec();
+        children.extend(self.children.drain(..));
+        self.children = SmallVec::from_vec(children);
+    }
+}
+
+impl Drop for Div {
+    fn drop(&mut self) {
+        if self.children.spilled() {
+            recycle_children_vec(mem::take(&mut self.children).into_vec());
+        }
+    }
+}
+
+/// How many children a div holds without a vector of its own.
+const DIV_INLINE_CHILDREN: usize = 2;
+
+/// The most children vectors a thread keeps for reuse.
+const CHILDREN_POOL_LIMIT: usize = 1024;
+
+/// The largest children vector a thread keeps for reuse, in children: above it, a few
+/// divs with very many children would keep their memory after they are gone.
+const CHILDREN_POOL_MAX_CAPACITY: usize = 256;
+
+/// The capacity a children vector is allocated with: a div that needs one most often
+/// has a few children only.
+const CHILDREN_POOL_MIN_CAPACITY: usize = 8;
+
+thread_local! {
+    static CHILDREN_POOL: RefCell<Vec<Vec<StackSafe<AnyElement>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Takes an empty children vector from the pool, or allocates one.
+fn pooled_children_vec() -> Vec<StackSafe<AnyElement>> {
+    CHILDREN_POOL
+        .try_with(|pool| pool.try_borrow_mut().ok()?.pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Vec::with_capacity(CHILDREN_POOL_MIN_CAPACITY))
+}
+
+/// Empties `children` and keeps it for [`pooled_children_vec`], unless the pool is full
+/// or the vector is too large to keep.
+fn recycle_children_vec(mut children: Vec<StackSafe<AnyElement>>) {
+    children.clear();
+    if children.capacity() <= DIV_INLINE_CHILDREN
+        || children.capacity() > CHILDREN_POOL_MAX_CAPACITY
+    {
+        return;
+    }
+    CHILDREN_POOL
+        .try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut()
+                && pool.len() < CHILDREN_POOL_LIMIT
+            {
+                pool.push(children);
+            }
+        })
+        .ok();
 }
 
 impl Element for Div {
