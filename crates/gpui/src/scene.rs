@@ -272,16 +272,16 @@ impl Scene {
         self.contents_id = Some(SceneContentsId::next());
     }
 
-    /// Lets a renderer's tests give a scene they built a [`SceneContentsId`],
-    /// as a window does when it finishes drawing one.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Lets a renderer's tests and benchmarks give a scene they built a
+    /// [`SceneContentsId`], as a window does when it finishes drawing one.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub fn assign_contents_id_for_test(&mut self) {
         self.assign_contents_id();
     }
 
     /// Lets a renderer's tests insert a sprite that turns with `transformation` around
     /// `center`, as a window does for an SVG with a timed transformation.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub fn insert_animated_sprite_for_test(
         &mut self,
         sprite: MonochromeSprite,
@@ -297,7 +297,7 @@ impl Scene {
 
     /// Lets a renderer's tests move the animated sprites to their pose at `elapsed`, as a
     /// window does before each present.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub fn advance_animations_for_test(&mut self, elapsed: Duration) {
         self.advance_animations(elapsed);
     }

@@ -48,6 +48,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_renderer_wgpu: A window that presents its last frame again without drawing, as on an expose or for a second after fast input, no longer writes the frame's instances again or creates their bind groups; scenes with animated SVGs are still written on every present.
 - gpui_platform_apple: A window that presents its last frame again without drawing, as on an expose, for a second after fast input, or while an SVG turns with a timed transformation, no longer writes the frame's primitives into a GPU buffer again: the Metal renderer keeps the instance buffer of the last scene each window drew, at most one buffer per window, until the window draws a different scene.
 - gpui_platform_linux: No longer depends on `smol`, and `gpui`'s `hot-reload` feature uses `async-io` directly instead of `smol`. The Linux sleep and wake listener now runs on GPUI's background executor instead of smol's global executor. ([#297](https://github.com/zed-industries/gpui/pull/297))
 - gpui: Replaying a cached view copies its text a layer at a time instead of a glyph at a time, so frames that reuse views cost less CPU.

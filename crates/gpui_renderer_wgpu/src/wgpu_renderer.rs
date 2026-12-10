@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    Scene, SceneContentsId, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -225,6 +225,12 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    /// The bindings of the last frame's instances, while the instance data still holds them
+    /// and their scene can be recognized when it is drawn again.
+    retained_instances: Option<(SceneContentsId, InstanceBindings)>,
+    /// How many scenes' instances were written, rather than reused.
+    #[cfg(test)]
+    instance_writes: usize,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -1301,6 +1307,9 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
+            retained_instances: None,
+            #[cfg(test)]
+            instance_writes: 0,
             #[cfg(all(
                 not(target_family = "wasm"),
                 any(test, feature = "bench-support", feature = "test-support")
@@ -1380,11 +1389,40 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
+        // A scene with the last frame's contents id is drawn from the instances and bind
+        // groups written for it then: the instance data is only written here, so it still
+        // holds them. Scenes with animated sprites, which move before every present, are
+        // always written.
+        let reusable_id = scene
+            .contents_id()
+            .filter(|_| scene.animated_sprites().next().is_none());
+        let instance_bindings = match self.retained_instances.take() {
+            Some((id, bindings)) if Some(id) == reusable_id => bindings,
+            _ => self.write_scene_instances(scene)?,
+        };
+        self.record_frame_with(
+            scene,
+            &instance_bindings,
+            frame_view,
+            size,
+            clear_color,
+            queries,
+        )?;
+        if let Some(id) = reusable_id {
+            self.retained_instances = Some((id, instance_bindings));
+        }
+        Ok(())
+    }
+
+    fn write_scene_instances(&mut self, scene: &Scene) -> Result<InstanceBindings> {
+        #[cfg(test)]
+        {
+            self.instance_writes += 1;
+        }
         let mut instance_offset = 0;
-        let instance_bindings = self
-            .write_instances(scene, &mut instance_offset)
+        self.write_instances(scene, &mut instance_offset)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
@@ -1396,7 +1434,18 @@ impl WgpuRendererCore {
                     scene.subpixel_sprites.len(),
                     scene.polychrome_sprites.len(),
                 )
-            })?;
+            })
+    }
+
+    fn record_frame_with(
+        &mut self,
+        scene: &Scene,
+        instance_bindings: &InstanceBindings,
+        frame_view: &wgpu::TextureView,
+        size: Size<DevicePixels>,
+        clear_color: wgpu::Color,
+        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
@@ -2924,6 +2973,156 @@ mod tests {
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     #[cfg(target_os = "linux")]
     const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    /// Quads, a path and, with `spinner`, a sprite of `atlas` that turns, as a window
+    /// finishes a scene. Colors depend on `seed`.
+    #[cfg(target_os = "linux")]
+    fn identified_scene(
+        seed: f32,
+        identify: bool,
+        spinner: Option<&dyn gpui::PlatformAtlas>,
+    ) -> anyhow::Result<gpui::Scene> {
+        let mut scene = gpui::Scene::default();
+        for index in 0..12 {
+            let bounds = Bounds {
+                origin: Point {
+                    x: ((index % 4) as f32 * 16.).into(),
+                    y: ((index / 4) as f32 * 16.).into(),
+                },
+                size: Size {
+                    width: 14f32.into(),
+                    height: 14f32.into(),
+                },
+            };
+            scene.insert_primitive(Quad {
+                order: 0,
+                border_style: BorderStyle::Solid,
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::hsla((seed + index as f32 / 12.) % 1., 0.8, 0.5, 0.8).into(),
+                border_color: Hsla::default(),
+                corner_radii: Corners::all(3f32.into()),
+                border_widths: Edges::default(),
+            });
+        }
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(8.), gpui::px(4.)));
+        builder.line_to(gpui::point(gpui::px(56.), gpui::px(12.)));
+        builder.line_to(gpui::point(gpui::px(20.), gpui::px(44.)));
+        builder.close();
+        scene.insert_primitive(PaintedPath::new(
+            builder.build()?,
+            1.,
+            ContentMask {
+                bounds: Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(64.), gpui::px(48.)),
+                },
+            },
+            gpui::hsla((seed + 0.5) % 1., 0.7, 0.4, 0.7).into(),
+        ));
+        if let Some(atlas) = spinner {
+            let tile_size = gpui::size(gpui::DevicePixels(16), gpui::DevicePixels(16));
+            let bytes: Vec<u8> = (0..16 * 16)
+                .map(|index| if index % 16 < 8 { 255 } else { 0 })
+                .collect();
+            let tile = atlas
+                .get_or_insert_with(
+                    gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                        path: "spinner".into(),
+                        size: tile_size,
+                    }),
+                    &mut || Ok(Some((tile_size, std::borrow::Cow::Borrowed(&bytes[..])))),
+                )?
+                .context("spinner tile")?;
+            let full = Bounds {
+                origin: Point::default(),
+                size: Size {
+                    width: 64f32.into(),
+                    height: 48f32.into(),
+                },
+            };
+            scene.insert_animated_sprite_for_test(
+                MonochromeSprite {
+                    order: 0,
+                    animation: gpui::SpriteAnimationId::NONE,
+                    tile,
+                    bounds: Bounds {
+                        origin: Point {
+                            x: 24f32.into(),
+                            y: 16f32.into(),
+                        },
+                        size: Size {
+                            width: 16f32.into(),
+                            height: 16f32.into(),
+                        },
+                    },
+                    content_mask: ContentMask { bounds: full },
+                    color: gpui::blue(),
+                    transformation: gpui::TransformationMatrix::unit(),
+                },
+                gpui::TimedTransformation::rotation(
+                    std::time::Duration::from_secs(1),
+                    gpui::Transformation::rotate(gpui::radians(0.)),
+                ),
+                gpui::point(gpui::px(32.), gpui::px(24.)),
+                1.,
+            );
+        }
+        scene.finish();
+        if identify {
+            scene.assign_contents_id_for_test();
+        }
+        Ok(scene)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scenes_drawn_again_reuse_their_instances_and_draw_the_same_pixels() -> anyhow::Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut fresh = WgpuHeadlessRenderer::new()?;
+        let size = Size {
+            width: gpui::DevicePixels(64),
+            height: gpui::DevicePixels(48),
+        };
+
+        let first = identified_scene(0.1, true, None)?;
+        let drawn = renderer.render_scene_to_image(&first, size)?;
+        assert_eq!(
+            drawn,
+            fresh.render_scene_to_image(&identified_scene(0.1, false, None)?, size)?
+        );
+        assert_eq!(renderer.render_scene_to_image(&first, size)?, drawn);
+        assert_eq!(renderer.core.instance_writes, 1, "the same scene is reused");
+
+        let second = identified_scene(0.6, true, None)?;
+        let second_drawn = renderer.render_scene_to_image(&second, size)?;
+        assert_ne!(second_drawn, drawn);
+        assert_eq!(
+            second_drawn,
+            fresh.render_scene_to_image(&identified_scene(0.6, false, None)?, size)?
+        );
+        assert_eq!(renderer.render_scene_to_image(&first, size)?, drawn);
+        assert_eq!(renderer.core.instance_writes, 3);
+
+        // Scenes without an id, or with animated sprites, are written every time.
+        let anonymous = identified_scene(0.1, false, None)?;
+        renderer.render_scene_to_image(&anonymous, size)?;
+        renderer.render_scene_to_image(&anonymous, size)?;
+        assert_eq!(renderer.core.instance_writes, 5);
+        let mut spinning = identified_scene(0.1, true, Some(&*renderer.sprite_atlas()))?;
+        let start = renderer.render_scene_to_image(&spinning, size)?;
+        spinning.advance_animations_for_test(std::time::Duration::from_millis(250));
+        let turned = renderer.render_scene_to_image(&spinning, size)?;
+        assert_eq!(renderer.core.instance_writes, 7);
+        assert_ne!(turned, start);
+        let mut expected = identified_scene(0.1, false, Some(&*fresh.sprite_atlas()))?;
+        expected.advance_animations_for_test(std::time::Duration::from_millis(250));
+        assert_eq!(turned, fresh.render_scene_to_image(&expected, size)?);
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
