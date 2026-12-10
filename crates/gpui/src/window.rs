@@ -504,6 +504,25 @@ pub(crate) struct FocusMap {
     pub(crate) dropped_handles: Vec<FocusId>,
 }
 
+/// The focus map that every focus handle shares, behind its lock.
+#[derive(Default)]
+pub(crate) struct FocusHandles {
+    map: RwLock<FocusMap>,
+    /// Whether `dropped_handles` may hold handles, so that the effect cycle, which looks
+    /// for them before every effect, need not take the write lock to find none. It is
+    /// set after each push and cleared before draining, both under the write lock, so a
+    /// drop on any thread is either drained or leaves it set for the next look.
+    pub(crate) has_dropped: AtomicBool,
+}
+
+impl std::ops::Deref for FocusHandles {
+    type Target = RwLock<FocusMap>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
 pub(crate) struct FocusRef {
     pub(crate) ref_count: AtomicUsize,
     pub(crate) tab_index: isize,
@@ -543,7 +562,7 @@ impl FocusId {
 /// A handle which can be used to track and manipulate the focused element in a window.
 pub struct FocusHandle {
     pub(crate) id: FocusId,
-    handles: Arc<RwLock<FocusMap>>,
+    handles: Arc<FocusHandles>,
     /// The index of this element in the tab order.
     pub tab_index: isize,
     /// Whether this element can be focused by tab navigation.
@@ -557,7 +576,7 @@ impl std::fmt::Debug for FocusHandle {
 }
 
 impl FocusHandle {
-    pub(crate) fn new(handles: &Arc<RwLock<FocusMap>>) -> Self {
+    pub(crate) fn new(handles: &Arc<FocusHandles>) -> Self {
         let id = handles.write().handles.insert(FocusRef {
             ref_count: AtomicUsize::new(1),
             tab_index: 0,
@@ -572,7 +591,7 @@ impl FocusHandle {
         }
     }
 
-    pub(crate) fn for_id(id: FocusId, handles: &Arc<RwLock<FocusMap>>) -> Option<Self> {
+    pub(crate) fn for_id(id: FocusId, handles: &Arc<FocusHandles>) -> Option<Self> {
         let lock = handles.read();
         let focus = lock.handles.get(id)?;
         if atomic_incr_if_not_zero(&focus.ref_count) == 0 {
@@ -686,6 +705,9 @@ impl Drop for FocusHandle {
             RwLockUpgradableReadGuard::upgrade(handles)
                 .dropped_handles
                 .push(self.id);
+            self.handles
+                .has_dropped
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -694,7 +716,7 @@ impl Drop for FocusHandle {
 #[derive(Clone, Debug)]
 pub struct WeakFocusHandle {
     pub(crate) id: FocusId,
-    pub(crate) handles: Weak<RwLock<FocusMap>>,
+    pub(crate) handles: Weak<FocusHandles>,
 }
 
 impl WeakFocusHandle {

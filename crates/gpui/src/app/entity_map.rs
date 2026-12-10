@@ -17,7 +17,10 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
+        },
     },
     thread::panicking,
 };
@@ -57,7 +60,7 @@ impl Display for EntityId {
 pub(crate) struct EntityMap {
     entities: SecondaryMap<EntityId, Box<dyn Any>>,
     accessed_entities: RefCell<AccessedEntities>,
-    ref_counts: Arc<RwLock<EntityRefCounts>>,
+    ref_counts: Arc<SharedRefCounts>,
 }
 
 /// The entities accessed during the current draw. An access is recorded only
@@ -82,6 +85,25 @@ impl AccessedEntities {
     }
 }
 
+/// The reference counts that every entity handle shares, behind their lock.
+#[doc(hidden)]
+pub(crate) struct SharedRefCounts {
+    lock: RwLock<EntityRefCounts>,
+    /// Whether `dropped_entity_ids` may hold entities, so that [`EntityMap::take_dropped`],
+    /// which runs before every effect, need not take the write lock to find it empty.
+    /// It is set after each push and cleared before draining, both under the write lock,
+    /// so a drop on any thread is either drained or leaves it set for the next call.
+    has_dropped: AtomicBool,
+}
+
+impl std::ops::Deref for SharedRefCounts {
+    type Target = RwLock<EntityRefCounts>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lock
+    }
+}
+
 #[doc(hidden)]
 pub(crate) struct EntityRefCounts {
     counts: SlotMap<EntityId, AtomicUsize>,
@@ -102,20 +124,23 @@ impl EntityMap {
                 frame: FxHashSet::default(),
                 scopes: Vec::new(),
             }),
-            ref_counts: Arc::new(RwLock::new(EntityRefCounts {
-                counts: SlotMap::with_key(),
-                dropped_entity_ids: Vec::new(),
-                #[cfg(any(test, gpui_leak_detection))]
-                leak_detector: LeakDetector {
-                    next_handle_id: 0,
-                    entity_handles: FxHashMap::default(),
-                },
-            })),
+            ref_counts: Arc::new(SharedRefCounts {
+                lock: RwLock::new(EntityRefCounts {
+                    counts: SlotMap::with_key(),
+                    dropped_entity_ids: Vec::new(),
+                    #[cfg(any(test, gpui_leak_detection))]
+                    leak_detector: LeakDetector {
+                        next_handle_id: 0,
+                        entity_handles: FxHashMap::default(),
+                    },
+                }),
+                has_dropped: AtomicBool::new(false),
+            }),
         }
     }
 
     #[doc(hidden)]
-    pub fn ref_counts_drop_handle(&self) -> Arc<RwLock<EntityRefCounts>> {
+    pub fn ref_counts_drop_handle(&self) -> Arc<SharedRefCounts> {
         self.ref_counts.clone()
     }
 
@@ -260,7 +285,11 @@ impl EntityMap {
     }
 
     pub fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
+        if !self.ref_counts.has_dropped.load(Acquire) {
+            return Vec::new();
+        }
         let ref_counts = &mut *self.ref_counts.write();
+        self.ref_counts.has_dropped.store(false, Relaxed);
         let dropped_entity_ids = ref_counts.dropped_entity_ids.drain(..);
         let accessed_entities = self.accessed_entities.get_mut();
 
@@ -347,7 +376,7 @@ pub(crate) struct Slot<T>(Entity<T>);
 pub struct AnyEntity {
     pub(crate) entity_id: EntityId,
     pub(crate) entity_type: TypeId,
-    entity_map: Weak<RwLock<EntityRefCounts>>,
+    entity_map: Weak<SharedRefCounts>,
     #[cfg(any(test, gpui_leak_detection))]
     handle_id: HandleId,
 }
@@ -356,7 +385,7 @@ impl AnyEntity {
     fn new(
         id: EntityId,
         entity_type: TypeId,
-        entity_map: Weak<RwLock<EntityRefCounts>>,
+        entity_map: Weak<SharedRefCounts>,
         #[cfg(any(test, gpui_leak_detection))] type_name: &'static str,
     ) -> Self {
         Self {
@@ -439,8 +468,8 @@ impl Clone for AnyEntity {
 
 impl Drop for AnyEntity {
     fn drop(&mut self) {
-        if let Some(entity_map) = self.entity_map.upgrade() {
-            let entity_map = entity_map.upgradable_read();
+        if let Some(shared) = self.entity_map.upgrade() {
+            let entity_map = shared.upgradable_read();
             let count = entity_map
                 .counts
                 .get(self.entity_id)
@@ -451,6 +480,7 @@ impl Drop for AnyEntity {
                 // We were the last reference to this entity, so we can remove it.
                 let mut entity_map = RwLockUpgradableReadGuard::upgrade(entity_map);
                 entity_map.dropped_entity_ids.push(self.entity_id);
+                shared.has_dropped.store(true, Release);
             }
         }
 
@@ -523,7 +553,7 @@ impl<T> Sealed for Entity<T> {}
 
 impl<T: 'static> Entity<T> {
     #[inline]
-    fn new(id: EntityId, entity_map: Weak<RwLock<EntityRefCounts>>) -> Self
+    fn new(id: EntityId, entity_map: Weak<SharedRefCounts>) -> Self
     where
         T: 'static,
     {
@@ -672,7 +702,7 @@ impl<T: 'static> PartialOrd for Entity<T> {
 pub struct AnyWeakEntity {
     pub(crate) entity_id: EntityId,
     entity_type: TypeId,
-    entity_ref_counts: Weak<RwLock<EntityRefCounts>>,
+    entity_ref_counts: Weak<SharedRefCounts>,
 }
 
 impl AnyWeakEntity {

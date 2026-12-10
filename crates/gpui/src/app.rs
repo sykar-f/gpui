@@ -18,7 +18,6 @@ use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
 use futures::{Future, FutureExt, channel::oneshot, future::LocalBoxFuture};
 use itertools::Itertools;
-use parking_lot::RwLock;
 use slotmap::SlotMap;
 
 pub use async_context::*;
@@ -54,14 +53,14 @@ use crate::{
     AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
     BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
     DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FocusHandle,
-    FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
-    Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
-    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
-    WindowInvalidator, WindowingRequest,
+    FocusHandles, FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
+    LayoutId, Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
+    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
+    RenderablePromptHandle, Reservation, ScreenCaptureSource, SharedString, SubscriberSet,
+    Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
+    TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
+    WindowHandle, WindowId, WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -981,7 +980,7 @@ pub struct App {
     pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
-    pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
+    pub(crate) focus_handles: Arc<FocusHandles>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
     pub(crate) keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
@@ -1071,7 +1070,7 @@ pub struct App {
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
     // Otherwise it may report false positives.
     #[cfg(any(test, gpui_leak_detection))]
-    _ref_counts: Arc<RwLock<EntityRefCounts>>,
+    _ref_counts: Arc<SharedRefCounts>,
 }
 
 #[derive(Clone)]
@@ -1134,7 +1133,7 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
-                focus_handles: Arc::new(RwLock::new(FocusMap::default())),
+                focus_handles: Arc::new(FocusHandles::default()),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 keyboard_layout,
                 keyboard_mapper,
@@ -2493,8 +2492,18 @@ impl App {
 
     /// Repeatedly called during `flush_effects` to handle a focused handle being dropped.
     fn release_dropped_focus_handles(&mut self) {
-        let focus_handles = self.focus_handles.clone();
-        let mut focus_handles = focus_handles.write();
+        if !self
+            .focus_handles
+            .has_dropped
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let shared_focus_handles = self.focus_handles.clone();
+        let mut focus_handles = shared_focus_handles.write();
+        shared_focus_handles
+            .has_dropped
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let FocusMap {
             handles,
             dropped_handles,
@@ -4367,6 +4376,74 @@ mod test {
 
         let (_, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
+    }
+
+    struct Released;
+
+    #[gpui::test]
+    fn test_entities_and_focus_handles_dropped_on_other_threads_are_released(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.add_window(|_, _| Empty);
+        let released = Rc::new(Cell::new(0));
+        let (entity, focus_handle) = cx.update(|cx| {
+            let entity = cx.new(|_| Released);
+            let released = released.clone();
+            cx.observe_release(&entity, move |_, _| released.set(released.get() + 1))
+                .detach();
+            (entity, cx.focus_handle())
+        });
+        window
+            .update(cx, |_, window, cx| window.focus(&focus_handle, cx))
+            .unwrap();
+        let focus_id = focus_handle.id;
+
+        // Flushes that find nothing dropped release nothing.
+        for _ in 0..3 {
+            cx.update(|_| {});
+        }
+        assert_eq!(released.get(), 0);
+
+        // The last handles go away on another OS thread, outside any update.
+        std::thread::spawn(move || drop((entity, focus_handle)))
+            .join()
+            .unwrap();
+        cx.read(|cx| {
+            assert_eq!(cx.focus_handles.read().dropped_handles, [focus_id]);
+        });
+        assert_eq!(released.get(), 0);
+
+        // The next update releases both before running anything else.
+        cx.update(|_| {});
+        assert_eq!(released.get(), 1);
+        cx.read(|cx| {
+            let handles = cx.focus_handles.read();
+            assert!(handles.dropped_handles.is_empty());
+            assert!(!handles.handles.contains_key(focus_id));
+        });
+        window
+            .update(cx, |_, window, cx| assert_eq!(window.focused(cx), None))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_entity_dropped_by_an_effect_is_released_before_the_next_effect(
+        cx: &mut TestAppContext,
+    ) {
+        let released = Rc::new(Cell::new(false));
+        let observed_release_first = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            let entity = cx.new(|_| Released);
+            let released_flag = released.clone();
+            cx.observe_release(&entity, move |_, _| released_flag.set(true))
+                .detach();
+            cx.defer(move |_| drop(entity));
+            let released = released.clone();
+            let observed_release_first = observed_release_first.clone();
+            cx.defer(move |_| observed_release_first.set(released.get()));
+        });
+        assert!(released.get());
+        assert!(observed_release_first.get());
     }
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
