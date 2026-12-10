@@ -87,6 +87,25 @@ static mut BLURRED_VIEW_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_UNARCHIVER_CLASS: *const AnyClass = ptr::null();
 
+/// Set once anything in the process could put a window into a native tab group or show its
+/// tab bar: a window opened or retagged with a tabbing identifier (which turns on
+/// `+[NSWindow allowsAutomaticWindowTabbing]` for every window), a tab command sent by GPUI or
+/// by AppKit, or restored window state. It is never cleared.
+///
+/// Until then every window is alone, without a tab bar, so the tab queries answer without
+/// asking AppKit: `-[NSWindow tabGroup]` and `-[NSWindow tabbedWindows]` build the window's tab
+/// bar controller on first use, which cost 14-15 ms of main-thread time before the first frame
+/// of every application, tabs or not.
+static WINDOW_TABBING_MAY_BE_IN_USE: AtomicBool = AtomicBool::new(false);
+
+fn note_window_tabbing_may_be_in_use() {
+    WINDOW_TABBING_MAY_BE_IN_USE.store(true, Ordering::Relaxed);
+}
+
+fn window_tabbing_may_be_in_use() -> bool {
+    WINDOW_TABBING_MAY_BE_IN_USE.load(Ordering::Relaxed)
+}
+
 // WindowLevel const value ref: https://docs.rs/core-graphics2/0.4.1/src/core_graphics2/window_level.rs.html
 #[allow(non_upper_case_globals)]
 const NSNormalWindowLevel: NSInteger = 0;
@@ -1044,6 +1063,7 @@ impl MacWindow {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
+                note_window_tabbing_may_be_in_use();
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
             } else {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::NO];
@@ -1571,6 +1591,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn merge_all_windows(&self) {
+        note_window_tabbing_may_be_in_use();
         let native_window = self.0.lock().native_window;
         extern "C" fn merge_windows_async(context: *mut std::ffi::c_void) {
             unsafe {
@@ -1586,6 +1607,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn move_tab_to_new_window(&self) {
+        note_window_tabbing_may_be_in_use();
         let native_window = self.0.lock().native_window;
         extern "C" fn move_tab_async(context: *mut std::ffi::c_void) {
             unsafe {
@@ -1604,6 +1626,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn toggle_window_tab_overview(&self) {
+        note_window_tabbing_may_be_in_use();
         let native_window = self.0.lock().native_window;
         unsafe {
             let _: () = msg_send![native_window, toggleTabOverview:ptr::null_mut::<AnyObject>()];
@@ -1615,6 +1638,7 @@ impl PlatformWindow for MacWindow {
         unsafe {
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
+                note_window_tabbing_may_be_in_use();
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
             } else {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::NO];
@@ -1682,6 +1706,8 @@ impl PlatformWindow for MacWindow {
         if state.is_empty() {
             return;
         }
+        // The restored state can include the window's tab bar.
+        note_window_tabbing_may_be_in_use();
         let native_window = self.0.lock().native_window;
         // SAFETY: `native_window` is a live `NSWindow` retained by this window's state. The NSData,
         // NSKeyedUnarchiver and `restoreStateWithCoder:` selectors are sent with their documented
@@ -2194,6 +2220,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
+        if !window_tabbing_may_be_in_use() {
+            // What AppKit answers for a window outside any tab group.
+            return None;
+        }
         unsafe {
             let windows: *mut AnyObject = msg_send![self.0.lock().native_window, tabbedWindows];
             if windows.is_null() {
@@ -2218,6 +2248,9 @@ impl PlatformWindow for MacWindow {
     }
 
     fn tab_bar_visible(&self) -> bool {
+        if !window_tabbing_may_be_in_use() {
+            return false;
+        }
         unsafe {
             let tab_group: *mut AnyObject = msg_send![self.0.lock().native_window, tabGroup];
             if tab_group.is_null() {
@@ -4366,6 +4399,8 @@ extern "C" fn add_titlebar_accessory_view_controller(
     _: Sel,
     view_controller: *mut AnyObject,
 ) {
+    // AppKit adds the native tab bar through this method.
+    note_window_tabbing_may_be_in_use();
     unsafe {
         let _: () = msg_send![super(this, class!(NSWindow)), addTitlebarAccessoryViewController: view_controller];
 
@@ -4379,6 +4414,7 @@ extern "C" fn add_titlebar_accessory_view_controller(
 }
 
 extern "C" fn move_tab_to_new_window(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    note_window_tabbing_may_be_in_use();
     unsafe {
         let _: () = msg_send![super(this, class!(NSWindow)), moveTabToNewWindow:ptr::null_mut::<AnyObject>()];
 
@@ -4393,6 +4429,7 @@ extern "C" fn move_tab_to_new_window(this: &AnyObject, _: Sel, _: *mut AnyObject
 }
 
 extern "C" fn merge_all_windows(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    note_window_tabbing_may_be_in_use();
     unsafe {
         let _: () =
             msg_send![super(this, class!(NSWindow)), mergeAllWindows:ptr::null_mut::<AnyObject>()];
@@ -4428,6 +4465,7 @@ extern "C" fn select_previous_tab(this: &AnyObject, _sel: Sel, _id: *mut AnyObje
 }
 
 extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
+    note_window_tabbing_may_be_in_use();
     unsafe {
         let _: () =
             msg_send![super(this, class!(NSWindow)), toggleTabBar:ptr::null_mut::<AnyObject>()];

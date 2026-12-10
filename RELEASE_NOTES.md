@@ -81,6 +81,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: A `div` reads its children's layout ids back from its layout node in prepaint instead of keeping a list of them, which allocated every frame for divs with more than two children.
 - gpui: A `div` with more than two children takes its children vector from a per-thread pool instead of allocating one every frame. Each thread keeps up to 1024 vectors of up to 256 children.
 - gpui: An element's state access is recorded once per frame instead of once in each phase that reads the state.
+- gpui_platform_macos: Opening a window no longer makes AppKit build its tab bar controller until window tabbing is in use (a window with a tabbing identifier, a tab command, or restored window state), which saves about 15 ms of main-thread time before the first frame.
 
 
 ### Fixed
