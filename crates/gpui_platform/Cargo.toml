@@ -40,6 +40,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "executor_timers"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "focus_cleanup"
 harness = false
 required-features = ["bench-support"]
