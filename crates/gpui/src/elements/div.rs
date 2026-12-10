@@ -2074,7 +2074,7 @@ thread_local! {
 
 /// Takes a box holding `StyleRefinement::default()` from the pool, or allocates one.
 #[inline]
-fn pooled_style_refinement() -> Box<StyleRefinement> {
+pub(crate) fn pooled_style_refinement() -> Box<StyleRefinement> {
     STYLE_REFINEMENT_POOL
         .try_with(|pool| pool.try_borrow_mut().ok()?.pop())
         .ok()
@@ -2084,7 +2084,7 @@ fn pooled_style_refinement() -> Box<StyleRefinement> {
 
 /// Resets `style` to the default and keeps it for [`pooled_style_refinement`], unless the
 /// pool is full.
-fn recycle_style_refinement(mut style: Box<StyleRefinement>) {
+pub(crate) fn recycle_style_refinement(mut style: Box<StyleRefinement>) {
     STYLE_REFINEMENT_POOL
         .try_with(|pool| {
             if let Ok(mut pool) = pool.try_borrow_mut()

@@ -69,6 +69,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: A `div` whose style is computed once per frame pushes its text style by index in prepaint and paint instead of cloning it in every phase.
 - gpui: `canvas` no longer carries its `Style` through its draw phases: `<Canvas<T> as Element>::RequestLayoutState` is now `()`.
 - gpui: `svg` keeps its `Interactivity` in the element arena, with its style box from the per-thread pool, as `div` does.
+- gpui: `canvas` keeps its style refinement in a box from the per-thread style pool.
 
 ### Fixed
 

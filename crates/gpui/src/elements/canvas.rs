@@ -14,7 +14,7 @@ pub fn canvas<T>(
     Canvas {
         prepaint: Some(Box::new(prepaint)),
         paint: Some(Box::new(paint)),
-        style: StyleRefinement::default(),
+        style: Some(crate::elements::div::pooled_style_refinement()),
     }
 }
 
@@ -23,33 +23,48 @@ pub fn canvas<T>(
 pub struct Canvas<T> {
     prepaint: Option<Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> T>>,
     paint: Option<Box<dyn FnOnce(Bounds<Pixels>, T, &mut Window, &mut App)>>,
-    style: StyleRefinement,
+    /// Out of line, so that moving the canvas doesn't copy it; taken from and returned to
+    /// the pool the divs use. Only `None` while the canvas is dropped.
+    style: Option<Box<StyleRefinement>>,
+}
+
+impl<T> Drop for Canvas<T> {
+    fn drop(&mut self) {
+        if let Some(style) = self.style.take() {
+            crate::elements::div::recycle_style_refinement(style);
+        }
+    }
 }
 
 impl<T> Canvas<T> {
     /// The style of the canvas. Computed again in each phase that needs it rather than kept
     /// as the layout state, which every phase of the canvas would move.
+    fn refinement(&self) -> &StyleRefinement {
+        self.style
+            .as_deref()
+            .expect("a canvas's style is only taken when dropped")
+    }
+
     fn computed_style(&self) -> Style {
         let mut style = Style::default();
-        style.refine(&self.style);
+        style.refine(self.refinement());
         style
     }
 
     /// Whether painting the canvas's style would only call the paint callback, as it does
     /// for a style with no background, border color or shadow.
     fn style_paints_nothing(&self, cx: &App) -> bool {
+        let style = self.refinement();
         #[cfg(debug_assertions)]
-        if self.style.debug.is_some()
-            || self.style.debug_below.is_some()
+        if style.debug.is_some()
+            || style.debug_below.is_some()
             || cx.has_global::<crate::DebugBelow>()
         {
             return false;
         }
         #[cfg(not(debug_assertions))]
         let _ = cx;
-        self.style.background.is_none()
-            && self.style.border_color.is_none()
-            && self.style.box_shadow.is_none()
+        style.background.is_none() && style.border_color.is_none() && style.box_shadow.is_none()
     }
 }
 
@@ -114,7 +129,9 @@ impl<T: 'static> Element for Canvas<T> {
 
 impl<T> Styled for Canvas<T> {
     fn style(&mut self) -> &mut crate::StyleRefinement {
-        &mut self.style
+        self.style
+            .as_deref_mut()
+            .expect("a canvas's style is only taken when dropped")
     }
 }
 
@@ -263,5 +280,19 @@ mod tests {
         // Unstyled, the canvas paints only its own quad.
         let unstyled = painted(cx, false, styles[0]);
         assert_eq!(unstyled.matches("Solid(").count(), 1, "{unstyled}");
+    }
+
+    #[test]
+    fn dropped_canvases_return_their_style_to_the_pool() {
+        use crate::elements::div::pooled_style_refinement;
+
+        let mut canvas = canvas(|_, _, _| (), |_, (), _, _| {})
+            .size(px(77.))
+            .bg(red());
+        let style: *const StyleRefinement = canvas.style();
+        drop(canvas);
+        let reused = pooled_style_refinement();
+        assert_eq!(&*reused as *const StyleRefinement, style);
+        assert_eq!(*reused, StyleRefinement::default());
     }
 }
