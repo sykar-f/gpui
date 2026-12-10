@@ -1035,6 +1035,127 @@ impl std::ops::Deref for ElementIdStack {
     }
 }
 
+/// The text style refinements pushed by the elements being drawn, outermost first.
+///
+/// Every refinement pushed during a frame is kept until the next frame begins, and the
+/// stack holds indices into them. So popping one costs nothing, and a refinement pushed
+/// again in a later phase of the frame (a div pushes its text style in layout, prepaint
+/// and paint) can be pushed again by index with [`Self::push_shared`], instead of cloned.
+#[derive(Default)]
+pub(crate) struct TextStyleStack {
+    /// The indices in `styles` of the refinements on the stack, outermost first.
+    entries: Vec<u32>,
+    /// The refinements pushed during the current frame, in the order they were pushed.
+    styles: Vec<TextStyleRefinement>,
+    /// Counts the frames, so that a [`SharedTextStyle`] from an earlier one is not used.
+    frame: u32,
+}
+
+/// What [`TextStyleStack::push_shared`] found out about a refinement pushed again in later
+/// phases of the frame. Whoever keeps it resets it whenever that refinement may change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SharedTextStyle {
+    /// Not pushed yet.
+    #[default]
+    Unknown,
+    /// The refinement is empty, so it is not pushed.
+    Empty,
+    /// The refinement was pushed at `index` in this frame's styles.
+    Pushed { frame: u32, index: u32 },
+}
+
+impl TextStyleStack {
+    pub(crate) fn push(&mut self, style: TextStyleRefinement) {
+        self.entries.push(self.styles.len() as u32);
+        self.styles.push(style);
+    }
+
+    /// Pushes a clone of `style`, cloned straight into place.
+    pub(crate) fn push_clone(&mut self, style: &TextStyleRefinement) {
+        self.entries.push(self.styles.len() as u32);
+        self.styles.extend_from_slice(std::slice::from_ref(style));
+    }
+
+    /// Pushes `style` unless it is empty, which must be the refinement `shared` was set
+    /// for, if `shared` is set: pushed again by index if `shared` says it was pushed
+    /// earlier in this frame, otherwise cloned, with `shared` set to where.
+    pub(crate) fn push_shared(
+        &mut self,
+        style: &TextStyleRefinement,
+        shared: &Cell<SharedTextStyle>,
+    ) {
+        match shared.get() {
+            SharedTextStyle::Empty => debug_assert!(!style.is_some()),
+            SharedTextStyle::Pushed { frame, index } if frame == self.frame => {
+                debug_assert!(self.styles[index as usize] == *style);
+                self.entries.push(index);
+            }
+            _ => {
+                if style.is_some() {
+                    shared.set(SharedTextStyle::Pushed {
+                        frame: self.frame,
+                        index: self.styles.len() as u32,
+                    });
+                    self.push_clone(style);
+                } else {
+                    shared.set(SharedTextStyle::Empty);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pop(&mut self) {
+        self.entries.pop();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// How many refinements were pushed during this frame, not counting pushes by index.
+    #[cfg(test)]
+    pub(crate) fn pushed_this_frame(&self) -> usize {
+        self.styles.len()
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Drops the refinements pushed during the previous frame.
+    fn begin_frame(&mut self) {
+        self.entries.clear();
+        self.styles.clear();
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    /// The refinements on the stack, outermost first.
+    pub(crate) fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &TextStyleRefinement> + ExactSizeIterator {
+        self.entries
+            .iter()
+            .map(|&index| &self.styles[index as usize])
+    }
+
+    /// Replaces the stack with `styles`, outermost first.
+    fn set(&mut self, styles: &[TextStyleRefinement]) {
+        self.clear();
+        for style in styles {
+            self.push_clone(style);
+        }
+    }
+}
+
 pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
@@ -1579,7 +1700,7 @@ pub struct Window {
     pub(crate) element_id_stack: ElementIdStack,
     /// Mixed into the scope of layout requests by [`Self::with_layout_scope_salt`].
     layout_scope_salt: Option<u64>,
-    pub(crate) text_style_stack: Vec<TextStyleRefinement>,
+    pub(crate) text_style_stack: TextStyleStack,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
@@ -2790,7 +2911,7 @@ impl Window {
             root: None,
             element_id_stack: ElementIdStack::default(),
             layout_scope_salt: None,
-            text_style_stack: Vec::new(),
+            text_style_stack: TextStyleStack::default(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
@@ -3170,7 +3291,7 @@ impl Window {
     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
     pub fn text_style(&self) -> TextStyle {
         let mut style = TextStyle::default();
-        for refinement in &self.text_style_stack {
+        for refinement in self.text_style_stack.iter() {
             style.refine(refinement);
         }
         style
@@ -4249,6 +4370,7 @@ impl Window {
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        self.text_style_stack.begin_frame();
 
         if self.platform_window.prepare_frame() {
             self.refresh();
@@ -4744,8 +4866,7 @@ impl Window {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
-                    self.text_style_stack
-                        .clone_from(&deferred_draw.text_style_stack);
+                    self.text_style_stack.set(&deferred_draw.text_style_stack);
                     (
                         deferred_draw.element.take(),
                         deferred_draw.parent_node,
@@ -4990,27 +5111,33 @@ impl Window {
         }
     }
 
-    /// Like [`Self::with_text_style`], but takes the style by reference and clones it
-    /// straight onto the stack, then drops it there, sparing two moves of it.
-    pub(crate) fn with_text_style_ref<F, R>(
+    /// Like [`Self::with_text_style`], but takes the style by reference, and doesn't push
+    /// it if it is empty. Without `shared`, clones it straight onto the stack. With it, for
+    /// a refinement pushed again in later phases of the frame, the first push notes in
+    /// `shared` where the clone is kept for the frame, and the later ones push that clone
+    /// again by index. Whoever keeps `shared` resets it whenever `style` may change.
+    pub(crate) fn with_shared_text_style<F, R>(
         &mut self,
-        style: Option<&TextStyleRefinement>,
+        style: &TextStyleRefinement,
+        shared: Option<&Cell<SharedTextStyle>>,
         f: F,
     ) -> R
     where
         F: FnOnce(&mut Self) -> R,
     {
         self.invalidator.debug_assert_paint_or_prepaint();
-        if let Some(style) = style {
-            let depth = self.text_style_stack.len();
-            self.text_style_stack
-                .extend_from_slice(std::slice::from_ref(style));
-            let result = f(self);
-            self.text_style_stack.truncate(depth);
-            result
-        } else {
-            f(self)
+        let depth = self.text_style_stack.len();
+        match shared {
+            Some(shared) => self.text_style_stack.push_shared(style, shared),
+            None => {
+                if style.is_some() {
+                    self.text_style_stack.push_clone(style);
+                }
+            }
         }
+        let result = f(self);
+        self.text_style_stack.truncate(depth);
+        result
     }
 
     /// Updates the cursor style at the platform level. This method should only be called
@@ -5405,7 +5532,7 @@ impl Window {
             current_view: self.current_view(),
             parent_node,
             element_id_stack: self.element_id_stack.clone(),
-            text_style_stack: self.text_style_stack.clone(),
+            text_style_stack: self.text_style_stack.iter().cloned().collect(),
             content_mask,
             rem_size: self.rem_size(),
             priority,
@@ -9242,6 +9369,111 @@ mod tests {
         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
+
+    #[test]
+    fn text_style_stack_resolves_its_refinements_in_order() {
+        use super::{SharedTextStyle, TextStyleStack};
+        use crate::{
+            FontFallbacks, FontFeatures, FontStyle, FontWeight, StrikethroughStyle, TextAlign,
+            TextOverflow, TextStyle, TextStyleRefinement, WhiteSpace, rems,
+        };
+        use refineable::Refineable as _;
+
+        let outer = TextStyleRefinement {
+            color: Some(crate::red()),
+            font_family: Some("Outer Sans".into()),
+            font_features: Some(FontFeatures(Arc::new(vec![("liga".into(), 0)]))),
+            font_size: Some(px(13.).into()),
+            line_height: Some(rems(1.5).into()),
+            ..Default::default()
+        };
+        let middle = TextStyleRefinement {
+            font_fallbacks: Some(FontFallbacks::from_fonts(vec!["Fallback".into()])),
+            font_weight: Some(FontWeight::BOLD),
+            font_style: Some(FontStyle::Italic),
+            background_color: Some(crate::green()),
+            underline: Some(UnderlineStyle {
+                thickness: px(2.),
+                color: Some(crate::blue()),
+                wavy: true,
+            }),
+            ..Default::default()
+        };
+        let inner = TextStyleRefinement {
+            color: Some(crate::blue()),
+            strikethrough: Some(StrikethroughStyle {
+                thickness: px(1.),
+                color: None,
+            }),
+            white_space: Some(WhiteSpace::Nowrap),
+            text_overflow: Some(TextOverflow::Truncate("…".into())),
+            text_align: Some(TextAlign::Right),
+            line_clamp: Some(3),
+            ..Default::default()
+        };
+        let empty = TextStyleRefinement::default();
+        let resolve = |stack: &TextStyleStack| {
+            let mut style = TextStyle::default();
+            for refinement in stack.iter() {
+                style.refine(refinement);
+            }
+            style
+        };
+        let expected = |refinements: &[&TextStyleRefinement]| {
+            let mut style = TextStyle::default();
+            for refinement in refinements {
+                style.refine(refinement);
+            }
+            style
+        };
+
+        let mut stack = TextStyleStack::default();
+        stack.begin_frame();
+        let middle_shared = Cell::new(SharedTextStyle::Unknown);
+        let empty_shared = Cell::new(SharedTextStyle::Unknown);
+        let inner_shared = Cell::new(SharedTextStyle::Unknown);
+
+        // Layout: the shared refinements are cloned the first time they are pushed.
+        stack.push(outer.clone());
+        stack.push_shared(&middle, &middle_shared);
+        stack.push_shared(&empty, &empty_shared);
+        stack.push_shared(&inner, &inner_shared);
+        assert_eq!(empty_shared.get(), SharedTextStyle::Empty);
+        assert_eq!(stack.len(), 3);
+        assert_eq!(stack.pushed_this_frame(), 3);
+        assert_eq!(resolve(&stack), expected(&[&outer, &middle, &inner]));
+        stack.truncate(2);
+        assert_eq!(resolve(&stack), expected(&[&outer, &middle]));
+        stack.pop();
+        stack.pop();
+        assert!(stack.is_empty());
+
+        // Prepaint: pushed again by index, in another order, with a refinement cloned
+        // between them.
+        stack.push_clone(&outer);
+        stack.push_shared(&inner, &inner_shared);
+        stack.push_shared(&empty, &empty_shared);
+        stack.push_shared(&middle, &middle_shared);
+        assert_eq!(stack.len(), 3);
+        assert_eq!(stack.pushed_this_frame(), 4);
+        assert_eq!(resolve(&stack), expected(&[&outer, &inner, &middle]));
+        assert_eq!(stack.iter().rev().next(), Some(&middle));
+
+        // A deferred draw restores a stack it kept by value.
+        let kept: Vec<_> = stack.iter().cloned().collect();
+        stack.clear();
+        stack.set(&kept);
+        assert_eq!(resolve(&stack), expected(&[&outer, &inner, &middle]));
+        stack.clear();
+
+        // The next frame clones them again instead of trusting indices from this one.
+        stack.begin_frame();
+        assert_eq!(stack.pushed_this_frame(), 0);
+        stack.push_shared(&inner, &inner_shared);
+        stack.push_shared(&middle, &middle_shared);
+        assert_eq!(stack.pushed_this_frame(), 2);
+        assert_eq!(resolve(&stack), expected(&[&inner, &middle]));
+    }
 
     #[gpui::test]
     async fn test_focus_handle_release(cx: &mut TestAppContext) {

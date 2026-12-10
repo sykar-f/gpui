@@ -15,6 +15,7 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use crate::window::SharedTextStyle;
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
@@ -1886,7 +1887,7 @@ impl InteractivityBox {
     /// The interactivity, and where its style computed during this frame's layout is kept
     /// for the later phases, if it has such a place.
     #[inline]
-    fn with_computed_style(&mut self) -> (&mut Interactivity, Option<&mut Option<Style>>) {
+    fn with_computed_style(&mut self) -> (&mut Interactivity, Option<&mut Option<ComputedStyle>>) {
         match self {
             Self::Arena(arena_interactivity) => {
                 let ArenaInteractivity {
@@ -1936,7 +1937,7 @@ impl std::ops::DerefMut for InteractivityBox {
 /// carry the code that drops a `Style`.
 #[cold]
 #[inline(never)]
-fn forget_computed_style(computed_style: &mut Option<Style>) {
+fn forget_computed_style(computed_style: &mut Option<ComputedStyle>) {
     *computed_style = None;
 }
 
@@ -1947,7 +1948,16 @@ struct ArenaInteractivity {
     /// The style computed when the div was laid out this frame, kept for prepaint and
     /// paint when they would compute the same one (see
     /// [`Interactivity::style_depends_on_state`]).
-    computed_style: Option<Style>,
+    computed_style: Option<ComputedStyle>,
+}
+
+/// A style a div computed when it was laid out, kept for its later phases in the frame.
+#[derive(Default)]
+pub(crate) struct ComputedStyle {
+    style: Style,
+    /// Where the window keeps the text style of `style` for the rest of the frame, once
+    /// pushed (see [`Window::with_shared_text_style`]). Replaced with the style.
+    text_style: Cell<SharedTextStyle>,
 }
 
 impl Drop for ArenaInteractivity {
@@ -2237,8 +2247,8 @@ impl Element for Div {
                 computed_style,
                 window,
                 cx,
-                |style, window, cx| {
-                    window.with_text_style_ref(style.text_style(), |window| {
+                |style, shared_text_style, window, cx| {
+                    window.with_shared_text_style(&style.text, shared_text_style, |window| {
                         child_layout_ids = self
                             .children
                             .iter_mut()
@@ -2595,10 +2605,10 @@ impl Interactivity {
         &mut self,
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
-        computed_style: Option<&mut Option<Style>>,
+        computed_style: Option<&mut Option<ComputedStyle>>,
         window: &mut Window,
         cx: &mut App,
-        f: impl FnOnce(&Style, &mut Window, &mut App) -> LayoutId,
+        f: impl FnOnce(&Style, Option<&Cell<SharedTextStyle>>, &mut Window, &mut App) -> LayoutId,
     ) -> LayoutId {
         self.request_layout_with_state(
             global_id,
@@ -2607,9 +2617,14 @@ impl Interactivity {
             cx,
             |this, element_state, window, cx| match computed_style {
                 Some(computed_style) if !this.style_depends_on_state() => {
-                    let style = computed_style.insert(Style::default());
-                    this.refine_style(style, None, element_state, window, cx);
-                    f(style, window, cx)
+                    let computed_style = computed_style.insert(ComputedStyle::default());
+                    this.refine_style(&mut computed_style.style, None, element_state, window, cx);
+                    f(
+                        &computed_style.style,
+                        Some(&computed_style.text_style),
+                        window,
+                        cx,
+                    )
                 }
                 computed_style => {
                     if let Some(computed_style) = computed_style {
@@ -2617,7 +2632,7 @@ impl Interactivity {
                     }
                     let mut style = Style::default();
                     this.refine_style(&mut style, None, element_state, window, cx);
-                    f(&style, window, cx)
+                    f(&style, None, window, cx)
                 }
             },
         )
@@ -2751,7 +2766,7 @@ impl Interactivity {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         content_size: Size<Pixels>,
-        computed_style: Option<&Style>,
+        computed_style: Option<&ComputedStyle>,
         window: &mut Window,
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
@@ -2804,7 +2819,7 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
                 let mut computed_here = None;
-                let style = self.style_for_phase(
+                let (style, shared_text_style) = self.style_for_phase(
                     computed_style,
                     &mut computed_here,
                     None,
@@ -2838,7 +2853,7 @@ impl Interactivity {
                     }
                 }
 
-                window.with_text_style_ref(style.text_style(), |window| {
+                window.with_shared_text_style(&style.text, shared_text_style, |window| {
                     window.with_content_mask(
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
@@ -3005,7 +3020,7 @@ impl Interactivity {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         hitbox: Option<&Hitbox>,
-        computed_style: Option<&Style>,
+        computed_style: Option<&ComputedStyle>,
         window: &mut Window,
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
@@ -3018,7 +3033,7 @@ impl Interactivity {
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
                 let mut computed_here = None;
-                let style = self.style_for_phase(
+                let (style, shared_text_style) = self.style_for_phase(
                     computed_style,
                     &mut computed_here,
                     hitbox,
@@ -3047,7 +3062,7 @@ impl Interactivity {
 
                 window.with_element_opacity(style.opacity, |window| {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
-                        window.with_text_style_ref(style.text_style(), |window| {
+                        window.with_shared_text_style(&style.text, shared_text_style, |window| {
                             window.with_content_mask(
                                 style.overflow_mask(bounds, window.rem_size()),
                                 |window| {
@@ -3957,18 +3972,22 @@ impl Interactivity {
 
     /// The style for the current phase: `computed_style`, the style computed when the
     /// element was laid out this frame, when computing it again would give the same result,
-    /// otherwise a newly computed one written to `computed_here`.
+    /// otherwise a newly computed one written to `computed_here`. With the style comes where
+    /// its text style is shared for the frame, for the computed style.
     #[inline]
     fn style_for_phase<'a>(
         &self,
-        computed_style: Option<&'a Style>,
+        computed_style: Option<&'a ComputedStyle>,
         computed_here: &'a mut Option<Style>,
         hitbox: Option<&Hitbox>,
         element_state: Option<&mut InteractiveElementState>,
         window: &mut Window,
         cx: &mut App,
-    ) -> &'a Style {
-        if let Some(computed_style) = computed_style
+    ) -> (&'a Style, Option<&'a Cell<SharedTextStyle>>) {
+        if let Some(ComputedStyle {
+            style: computed_style,
+            text_style,
+        }) = computed_style
             && !self.style_depends_on_state()
             && !(hitbox.is_some() && cx.has_active_drag())
         {
@@ -3989,11 +4008,11 @@ impl Interactivity {
                 #[cfg(test)]
                 self.assert_style_is_current(computed_style, hitbox, None, window, cx);
             }
-            computed_style
+            (computed_style, Some(text_style))
         } else {
             let style = computed_here.insert(Style::default());
             self.refine_style(style, hitbox, element_state, window, cx);
-            style
+            (style, None)
         }
     }
 
@@ -6515,7 +6534,7 @@ mod tests {
 
         let mut interactivity = arena.alloc(|| ArenaInteractivity {
             interactivity: ManuallyDrop::new(Interactivity::with_base_style(base_style)),
-            computed_style: Some(Style::default()),
+            computed_style: Some(ComputedStyle::default()),
         });
         let captured = witness.clone();
         interactivity
@@ -6653,6 +6672,196 @@ mod tests {
         let seen = seen.borrow();
         assert_eq!(seen.prepaint, [crate::blue(), crate::red()]);
         assert_eq!(seen.paint, [crate::blue(), crate::red()]);
+    }
+
+    #[gpui::test]
+    fn div_text_styles_are_cloned_once_per_frame(cx: &mut TestAppContext) {
+        let seen = Rc::new(RefCell::new(SeenTextColors::default()));
+        let window = cx.add_window({
+            let seen = seen.clone();
+            move |_, _| NestedTextStyleView { seen }
+        });
+        for _ in 0..2 {
+            cx.update_window(window.into(), |_, window, cx| {
+                *seen.borrow_mut() = SeenTextColors::default();
+                window.refresh();
+                window.draw(cx).clear(cx);
+                // Each of the two divs with a text style cloned it once, in layout, and
+                // pushed that clone again in prepaint and paint.
+                assert_eq!(window.text_style_stack.pushed_this_frame(), 2);
+                assert!(window.text_style_stack.is_empty());
+            })
+            .unwrap();
+            let seen = seen.borrow();
+            assert_eq!(seen.prepaint, [crate::blue(), crate::red()]);
+            assert_eq!(seen.paint, [crate::blue(), crate::red()]);
+        }
+    }
+
+    type SeenTextStyles = Rc<RefCell<Vec<(&'static str, usize, crate::TextStyle)>>>;
+
+    /// Records the text style it sees in each phase.
+    struct TextStyleProbe {
+        index: usize,
+        seen: SeenTextStyles,
+    }
+
+    impl Element for TextStyleProbe {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, ()) {
+            let style = window.text_style();
+            self.seen.borrow_mut().push(("layout", self.index, style));
+            (window.request_layout(Style::default(), [], cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            window: &mut Window,
+            _: &mut App,
+        ) {
+            let style = window.text_style();
+            self.seen.borrow_mut().push(("prepaint", self.index, style));
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut (),
+            window: &mut Window,
+            _: &mut App,
+        ) {
+            let style = window.text_style();
+            self.seen.borrow_mut().push(("paint", self.index, style));
+        }
+    }
+
+    struct EveryTextStyleView {
+        refinements: [crate::TextStyleRefinement; 3],
+        seen: SeenTextStyles,
+    }
+
+    impl EveryTextStyleView {
+        fn probe(&self, index: usize) -> TextStyleProbe {
+            TextStyleProbe {
+                index,
+                seen: self.seen.clone(),
+            }
+        }
+
+        fn styled(&self, index: usize) -> Div {
+            let mut div = div();
+            *div.text_style() = self.refinements[index].clone();
+            div
+        }
+    }
+
+    impl Render for EveryTextStyleView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.styled(0).child(self.probe(0)).child(
+                self.styled(1).child(self.probe(1)).child(
+                    // Without a text style, then with one that has to be computed in every
+                    // phase, since it depends on the hover state.
+                    div().child(
+                        self.styled(2)
+                            .id("hoverable")
+                            .hover(|style| style.bg(crate::red()))
+                            .child(self.probe(2)),
+                    ),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn div_text_styles_of_every_kind_resolve_alike_in_every_phase(cx: &mut TestAppContext) {
+        use crate::{
+            FontFallbacks, FontFeatures, FontStyle, FontWeight, StrikethroughStyle, TextAlign,
+            TextOverflow, TextStyle, TextStyleRefinement, UnderlineStyle, WhiteSpace, rems,
+        };
+
+        let refinements = [
+            TextStyleRefinement {
+                color: Some(crate::red()),
+                font_family: Some("Outer Sans".into()),
+                font_features: Some(FontFeatures(Arc::new(vec![("liga".into(), 0)]))),
+                font_size: Some(px(13.).into()),
+                line_height: Some(rems(1.5).into()),
+                ..Default::default()
+            },
+            TextStyleRefinement {
+                font_fallbacks: Some(FontFallbacks::from_fonts(vec!["Fallback".into()])),
+                font_weight: Some(FontWeight::BOLD),
+                font_style: Some(FontStyle::Italic),
+                background_color: Some(crate::green()),
+                underline: Some(UnderlineStyle {
+                    thickness: px(2.),
+                    color: Some(crate::blue()),
+                    wavy: true,
+                }),
+                ..Default::default()
+            },
+            TextStyleRefinement {
+                color: Some(crate::blue()),
+                strikethrough: Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                }),
+                white_space: Some(WhiteSpace::Nowrap),
+                text_overflow: Some(TextOverflow::Truncate("…".into())),
+                text_align: Some(TextAlign::Right),
+                line_clamp: Some(3),
+                ..Default::default()
+            },
+        ];
+        let mut expected = Vec::new();
+        let mut style = TextStyle::default();
+        for refinement in &refinements {
+            style.refine(refinement);
+            expected.push(style.clone());
+        }
+
+        let seen = SeenTextStyles::default();
+        let window = cx.add_window({
+            let seen = seen.clone();
+            let refinements = refinements.clone();
+            move |_, _| EveryTextStyleView { refinements, seen }
+        });
+        for _ in 0..2 {
+            seen.borrow_mut().clear();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), 9);
+            for (phase, index, style) in seen.iter() {
+                assert_eq!(style, &expected[*index], "probe {index} in {phase}");
+            }
+        }
     }
 
     thread_local! {
