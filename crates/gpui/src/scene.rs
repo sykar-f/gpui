@@ -1573,6 +1573,7 @@ impl Eq for TransformationMatrix {}
 
 impl TransformationMatrix {
     /// The unit matrix, has no effect.
+    #[inline]
     pub fn unit() -> Self {
         Self {
             rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
@@ -1643,10 +1644,18 @@ impl TransformationMatrix {
     }
 
     /// The smallest bounds that contain `bounds` once it is transformed.
+    ///
+    /// Inlined, so that the test for the unit matrix, which is what nearly every primitive has,
+    /// folds away where the matrix is known, as for glyphs and quads.
+    #[inline(always)]
     pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         if *self == Self::unit() {
             return bounds;
         }
+        self.transform_bounds_slow(bounds)
+    }
+
+    fn transform_bounds_slow(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         let [[xx, xy], [yx, yy]] = self.rotation_scale;
         let [translate_x, translate_y] = self.translation;
         let corners = [
@@ -2326,6 +2335,40 @@ mod tests {
             );
         }
         assert!(nested_layers > 100);
+    }
+
+    #[test]
+    fn transformed_bounds_contain_the_transformed_corners() {
+        let bounds = Bounds {
+            origin: point(ScaledPixels(10.), ScaledPixels(20.)),
+            size: size(ScaledPixels(30.), ScaledPixels(40.)),
+        };
+        assert_eq!(
+            TransformationMatrix::unit().transform_bounds(bounds),
+            bounds
+        );
+        let moved =
+            TransformationMatrix::unit().translate(point(ScaledPixels(5.), ScaledPixels(-5.)));
+        assert_eq!(
+            moved.transform_bounds(bounds),
+            Bounds {
+                origin: point(ScaledPixels(15.), ScaledPixels(15.)),
+                ..bounds
+            }
+        );
+        // A quarter turn clockwise maps (x, y) to (-y, x).
+        let turned = TransformationMatrix::unit().rotate(Radians(std::f32::consts::FRAC_PI_2));
+        let turned_bounds = turned.transform_bounds(bounds);
+        let expected = [-60., 10., 40., 30.];
+        let actual = [
+            turned_bounds.origin.x.0,
+            turned_bounds.origin.y.0,
+            turned_bounds.size.width.0,
+            turned_bounds.size.height.0,
+        ];
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-3, "{actual} != {expected}");
+        }
     }
 
     #[test]
