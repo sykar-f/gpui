@@ -1,3 +1,4 @@
+use crate::shrink::ShrinkPolicy;
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
     Point, Size, Style, StyleRefinement, Window, size,
@@ -146,6 +147,11 @@ pub struct TaffyLayoutEngine {
     /// entry always describes the node that holds the slot now.
     frame_stamp: u64,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// The most nodes the tree has held since it was last built, which its storage keeps
+    /// room for.
+    node_high_water: usize,
+    /// Builds the tree again, with storage for what the UI uses, after a spike grew it.
+    shrink: ShrinkPolicy,
     /// How many times a node's Taffy style was set, which marks it and its ancestors dirty.
     #[cfg(test)]
     style_sets: usize,
@@ -332,6 +338,9 @@ fn node_key(id: NodeId) -> DefaultKey {
     KeyData::from_ffi(id.into()).into()
 }
 
+/// The tree is not rebuilt to give back storage below this many nodes, about 1.5 MB.
+const MIN_RETAINED_LAYOUT_NODES: usize = 1024;
+
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
 
 impl TaffyLayoutEngine {
@@ -345,6 +354,8 @@ impl TaffyLayoutEngine {
             frame_nodes: Vec::new(),
             frame_stamp: 1,
             layout_bounds_scratch_space: Vec::new(),
+            node_high_water: 0,
+            shrink: ShrinkPolicy::default(),
             #[cfg(test)]
             style_sets: 0,
         }
@@ -385,21 +396,56 @@ impl TaffyLayoutEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn node_count(&self) -> usize {
-        self.taffy.total_node_count()
-    }
-
-    #[cfg(test)]
     pub(crate) fn style_sets(&self) -> usize {
         self.style_sets
     }
 
     /// Ends the frame: nodes that weren't requested during it are evicted.
     pub fn clear(&mut self) {
+        self.node_high_water = self.node_high_water.max(self.taffy.total_node_count());
         self.restore_stale_stretches();
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
         self.frame_stamp += 1;
+        if self
+            .shrink
+            .record(
+                self.taffy.total_node_count(),
+                self.node_high_water,
+                MIN_RETAINED_LAYOUT_NODES,
+            )
+            .is_some()
+        {
+            self.release_storage();
+        }
+    }
+
+    /// The nodes the tree holds: those requested last frame, and those kept for reuse.
+    pub(crate) fn node_count(&self) -> usize {
+        self.taffy.total_node_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_high_water(&self) -> usize {
+        self.node_high_water
+    }
+
+    /// Drops every node and the storage of the tree and the maps beside it, which keep the
+    /// size of the largest tree they held: the next frame builds its tree from scratch, in
+    /// storage sized for it.
+    fn release_storage(&mut self) {
+        let mut taffy = TaffyTree::new();
+        taffy.disable_rounding();
+        self.taffy = taffy;
+        self.contexts = SecondaryMap::new();
+        self.cache = LayoutCache {
+            scale_factor: self.cache.scale_factor,
+            ..LayoutCache::default()
+        };
+        self.frame_nodes = Vec::new();
+        self.layout_bounds_scratch_space = Vec::new();
+        self.frame_stamp += 1;
+        self.node_high_water = 0;
     }
 
     /// The node's entry in `frame_nodes`, emptied if it described an earlier holder of

@@ -1,3 +1,4 @@
+use crate::shrink::ShrinkPolicy;
 use std::{
     alloc::{self, handle_alloc_error},
     cell::Cell,
@@ -85,6 +86,9 @@ pub struct Arena {
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
     scope_depth: usize,
+    /// Frees chunks that clears keep finding unused, after a spike grew the arena.
+    shrink: ShrinkPolicy,
+    shrink_elements: ShrinkPolicy,
 }
 
 impl Drop for Arena {
@@ -103,6 +107,8 @@ impl Arena {
             current_chunk_index: 0,
             chunk_size,
             scope_depth: 0,
+            shrink: ShrinkPolicy::default(),
+            shrink_elements: ShrinkPolicy::default(),
         }
     }
 
@@ -150,11 +156,19 @@ impl Arena {
     fn force_clear(&mut self) {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
-        self.elements.clear();
+        self.shrink_elements.clear_vec(&mut self.elements);
+        let used_chunks = self.current_chunk_index + 1;
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
         self.current_chunk_index = 0;
+        if let Some(chunks) = self.shrink.record(used_chunks, self.chunks.len(), 1) {
+            self.chunks.truncate(chunks);
+            log::trace!(
+                "decreased element arena capacity to {}kb",
+                self.capacity() / 1024
+            );
+        }
     }
 
     #[inline(always)]

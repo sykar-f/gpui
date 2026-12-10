@@ -4717,6 +4717,12 @@ impl Window {
                 self.glyph_cache.clear();
                 self.line_glyph_cache.clear();
             }
+            // The last draw's elements are gone, so the pools hold every box they took.
+            crate::elements::shrink_element_pools(
+                self.layout_engine
+                    .as_ref()
+                    .map_or(0, |engine| engine.node_count()),
+            );
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
             {
@@ -7141,6 +7147,11 @@ impl Window {
     #[cfg(test)]
     pub(crate) fn layout_node_count(&self) -> usize {
         self.layout_engine.as_ref().unwrap().node_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layout_node_high_water(&self) -> usize {
+        self.layout_engine.as_ref().unwrap().node_high_water()
     }
 
     #[cfg(test)]
@@ -13760,6 +13771,86 @@ mod tests {
         assert_eq!(
             decodes.load(std::sync::atomic::Ordering::SeqCst),
             decodes_after_failure
+        );
+    }
+
+    struct RowsView {
+        rows: Rc<Cell<usize>>,
+    }
+
+    impl Render for RowsView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .children((0..self.rows.get()).map(|row| {
+                    div()
+                        .flex()
+                        .h(px(10.))
+                        .w(px(20. + (row % 7) as f32))
+                        .debug_selector(move || format!("row-{row}"))
+                        .child(div().size(px(4.)))
+                        .child(div().size(px(5.)))
+                        .child(div().size(px(6.)))
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn test_frame_storage_shrinks_after_a_spike(cx: &mut TestAppContext) {
+        let rows = Rc::new(Cell::new(5));
+        let (_, cx) = cx.add_window_view(|_, _| RowsView { rows: rows.clone() });
+        let draw = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let mut bounds = window
+                    .rendered_frame
+                    .debug_bounds
+                    .iter()
+                    .map(|(selector, bounds)| (selector.clone(), *bounds))
+                    .collect::<Vec<_>>();
+                bounds.sort_by(|a, b| a.0.cmp(&b.0));
+                bounds
+            })
+        };
+        let steady_bounds = draw(cx);
+        let steady_arena = cx.update(|_, cx| cx.element_arena.borrow().capacity());
+
+        rows.set(3_000);
+        draw(cx);
+        let spike_arena = cx.update(|_, cx| cx.element_arena.borrow().capacity());
+        let spike_nodes = cx.update(|window, _| window.layout_node_high_water());
+        assert!(
+            spike_arena > 4 * steady_arena,
+            "{spike_arena} {steady_arena}"
+        );
+        assert!(spike_nodes > 12_000);
+        assert!(crate::elements::style_refinement_pool_len() > 4_000);
+
+        // A steady small UI gives the spike back once it has been small long enough, and
+        // lays out the same before and after.
+        rows.set(5);
+        for _ in 0..crate::shrink::SHRINK_AFTER_USES + 2 {
+            assert_eq!(draw(cx), steady_bounds);
+        }
+        assert!(cx.update(|window, _| window.layout_node_high_water()) < spike_nodes / 4);
+        assert!(cx.update(|_, cx| cx.element_arena.borrow().capacity()) <= 2 * steady_arena);
+        assert!(crate::elements::style_refinement_pool_len() < 1_000);
+
+        // From there on, the small UI keeps its storage.
+        let settled_arena = cx.update(|_, cx| cx.element_arena.borrow().capacity());
+        let settled_nodes = cx.update(|window, _| window.layout_node_high_water());
+        for _ in 0..2 * crate::shrink::SHRINK_AFTER_USES {
+            assert_eq!(draw(cx), steady_bounds);
+        }
+        assert_eq!(
+            cx.update(|_, cx| cx.element_arena.borrow().capacity()),
+            settled_arena
+        );
+        assert_eq!(
+            cx.update(|window, _| window.layout_node_high_water()),
+            settled_nodes
         );
     }
 

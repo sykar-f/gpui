@@ -15,6 +15,7 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use crate::shrink::{ShrinkPolicy, min_capacity};
 use crate::window::SharedTextStyle;
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
@@ -2096,6 +2097,67 @@ pub(crate) fn recycle_style_refinement(mut style: Box<StyleRefinement>) {
         })
         .ok();
 }
+
+thread_local! {
+    static ELEMENT_POOLS_SHRINK: Cell<[ShrinkPolicy; 2]> =
+        const { Cell::new([ShrinkPolicy::new(); 2]) };
+}
+
+/// Gives back the style boxes and children vectors this thread's pools keep beyond what its
+/// draws use, once a spike filled them. Call between draws, when every element of the last
+/// draw has returned its box, with an upper bound of how many elements a window draws, such
+/// as its number of layout nodes.
+pub(crate) fn shrink_element_pools(elements_per_draw: usize) {
+    fn shrink_pool<T>(
+        pool: &RefCell<Vec<T>>,
+        policy: &mut ShrinkPolicy,
+        used: usize,
+        min_len: usize,
+    ) {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && let Some(len) = policy.record(used, pool.len(), min_len)
+        {
+            pool.truncate(len);
+            pool.shrink_to(len);
+        }
+    }
+
+    ELEMENT_POOLS_SHRINK
+        .try_with(|policies| {
+            let [mut styles, mut children] = policies.get();
+            STYLE_REFINEMENT_POOL
+                .try_with(|pool| {
+                    shrink_pool(
+                        pool,
+                        &mut styles,
+                        elements_per_draw,
+                        min_capacity::<StyleRefinement>(),
+                    )
+                })
+                .ok();
+            CHILDREN_POOL
+                .try_with(|pool| {
+                    shrink_pool(
+                        pool,
+                        &mut children,
+                        elements_per_draw,
+                        MIN_RETAINED_CHILDREN_VECS,
+                    )
+                })
+                .ok();
+            policies.set([styles, children]);
+        })
+        .ok();
+}
+
+/// How many style boxes this thread's pool keeps.
+#[cfg(test)]
+pub(crate) fn style_refinement_pool_len() -> usize {
+    STYLE_REFINEMENT_POOL.with(|pool| pool.borrow().len())
+}
+
+/// The children pool is not shrunk below this many vectors.
+const MIN_RETAINED_CHILDREN_VECS: usize = 64;
 
 /// A [`Div`] element, the all-in-one element for building complex UIs in GPUI
 pub struct Div {

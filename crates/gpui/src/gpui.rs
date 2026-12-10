@@ -49,6 +49,7 @@ mod platform;
 mod platform_scheduler;
 mod scene;
 mod shared_uri;
+mod shrink;
 mod spring;
 mod style;
 mod styled;
