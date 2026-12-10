@@ -96,6 +96,9 @@ struct AppleTextSystemState {
     run_layout_bytes: usize,
     run_layout_key: Vec<u8>,
     run_advances: Vec<CGSize>,
+    /// The characters before which a font run may be cut after a space, keyed like
+    /// `sized_fonts`. See `probe_space_cuts`.
+    space_cuts: FxHashMap<(FontId, u32), u128>,
 }
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
@@ -108,6 +111,14 @@ const MAX_RUN_LAYOUT_BYTES: usize = 768 << 10;
 
 /// Longer lines are laid out whole, without consulting `run_layouts`.
 const MAX_RUN_LAYOUT_LINE_LEN: usize = 512;
+
+/// Every printable ASCII character but the space, as bits `1 << (byte - b' ')`.
+const ALL_SPACE_CUTS: u128 = ((1 << 95) - 1) & !1;
+
+/// Characters that fonts kern after a space more often than others (Helvetica, Arial, Times
+/// and Palatino kern a space before some of these). `probe_space_cuts` sets them next to
+/// each other, so that a cut it refuses before one of them takes few clean characters along.
+const OFTEN_KERNED_AFTER_SPACE: &[u8] = b"ATVWYFJLP\"'";
 
 /// The CoreText runs that one font run of a line shapes into.
 #[derive(Default)]
@@ -130,6 +141,17 @@ struct RunGlyph {
     /// Byte index relative to the start of the font run.
     index: u32,
     y: f32,
+}
+
+/// A glyph as `probe_space_cuts` compares them, with its advance and vertical offset as bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ProbeGlyph {
+    font_id: FontId,
+    id: CGGlyph,
+    /// UTF-16 index, which is the byte index in ASCII text.
+    index: usize,
+    advance: u64,
+    y: u64,
 }
 
 impl RunLayout {
@@ -169,6 +191,7 @@ impl AppleTextSystem {
             run_layout_bytes: 0,
             run_layout_key: Vec::new(),
             run_advances: Vec::new(),
+            space_cuts: FxHashMap::default(),
         }))
     }
 }
@@ -756,24 +779,214 @@ impl AppleTextSystemState {
 
     /// Shapes one font run on its own, as `layout_whole_line` sets it, and caches its layout.
     fn shape_run(&mut self, text: &str, font_size: Pixels, run: FontRun) {
-        let mut string = CFMutableAttributedString::new();
-        string.replace_str(&CFString::new(text), CFRange::init(0, 0));
-        // SAFETY: the range covers the string, and a `CTFont` is the value type the font
-        // attribute takes.
-        unsafe {
-            string.set_attribute(
-                CFRange::init(0, string.char_len()),
-                kCTFontAttributeName,
-                &self.sized_font(run.font_id, font_size),
-            );
-        }
-        let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        let line = self.line_alone(text, run.font_id, font_size, false);
         let glyph_runs = line
             .glyph_runs()
             .iter()
             .map(|glyph_run| (self.font_id_for_run(&glyph_run), glyph_run.clone()))
             .collect::<SmallVec<[_; 2]>>();
         self.cache_run_layouts(text, font_size, &[run], &glyph_runs);
+    }
+
+    /// Shapes text in one font on its own, as `layout_whole_line` sets a run of it, or after
+    /// a space, as it follows a cut within a run.
+    fn line_alone(
+        &mut self,
+        text: &str,
+        font_id: FontId,
+        font_size: Pixels,
+        after_space: bool,
+    ) -> CTLine {
+        let mut string = CFMutableAttributedString::new();
+        if after_space {
+            string.replace_str(&CFString::new(" "), CFRange::init(0, 0));
+        }
+        string.replace_str(&CFString::new(text), CFRange::init(string.char_len(), 0));
+        // SAFETY: the range covers the string, and a `CTFont` is the value type the font
+        // attribute takes.
+        unsafe {
+            string.set_attribute(
+                CFRange::init(0, string.char_len()),
+                kCTFontAttributeName,
+                &self.sized_font(font_id, font_size),
+            );
+        }
+        CTLine::new_with_attributed_string(string.as_concrete_TypeRef())
+    }
+
+    /// The characters before which a run of printable ASCII in this font at this exact size
+    /// may be cut after a space, as bits `1 << (byte - b' ')`.
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn space_cuts(&mut self, font_id: FontId, font_size: Pixels) -> u128 {
+        let key = (font_id, f32::from(font_size).to_bits());
+        if let Some(&cuts) = self.space_cuts.get(&key) {
+            return cuts;
+        }
+        let cuts = self.probe_space_cuts(font_id, font_size);
+        if self.space_cuts.len() >= MAX_SIZED_FONTS {
+            self.space_cuts.clear();
+        }
+        self.space_cuts.insert(key, cuts);
+        cuts
+    }
+
+    /// Finds where a run may be cut into pieces that CoreText shapes on their own exactly as
+    /// it shapes them within the run: same fonts, glyphs, string indices, advances and
+    /// vertical offsets, so that positions, the running sum of the advances, agree too.
+    ///
+    /// A cut goes between the spaces that end one piece and the character that starts the
+    /// next. Within a run that character always follows a space, and fonts shape a word after
+    /// a space differently from one at the start of a line (Zapfino joins "the" into one
+    /// glyph only after a space), so every piece but the first of a run is shaped after a
+    /// space whose glyph is then left out. That still leaves what follows a cut: a font can
+    /// kern a space with the next character, as Helvetica and Times do before `A`, `T` and
+    /// `Y`, which a piece ending in that space cannot know about. So the probe shapes every
+    /// printable character followed by a space on its own, then lays them all end to end as
+    /// one run, once with one space and once with two after each, in two orders, and allows a
+    /// cut before a character only where every piece next to the cut came out of the run as it
+    /// came out alone. A cut is refused on both sides of a piece that differs, since a piece
+    /// can be changed by what follows it as well as by what precedes it.
+    ///
+    /// The probe sees each character after a space in two contexts. What it cannot see is a
+    /// rule that reaches past the space into the words on both sides of it (kerning a space
+    /// differently by the word before it, or contextual substitutions and `kerx` state
+    /// machines spanning several glyphs on each side), or that only applies after characters
+    /// other than those the probe happens to set before it. None of the 40 macOS and bundled
+    /// fonts in the tests does, over thousands of generated lines.
+    fn probe_space_cuts(&mut self, font_id: FontId, font_size: Pixels) -> u128 {
+        let order = OFTEN_KERNED_AFTER_SPACE
+            .iter()
+            .copied()
+            .chain((b'!'..=b'~').filter(|byte| !OFTEN_KERNED_AFTER_SPACE.contains(byte)))
+            .collect::<SmallVec<[u8; 96]>>();
+        let mut cuts = ALL_SPACE_CUTS;
+        let mut first = SmallVec::new();
+        for (spaces, reversed) in [(" ", false), ("  ", true)] {
+            let mut units = order.clone();
+            if reversed {
+                units.reverse();
+            }
+            // Set the last piece first as well, so that the first is tested after a space.
+            units.insert(0, *units.last().unwrap());
+
+            // Every piece but the first follows a space.
+            let mut after_space = vec![SmallVec::<[ProbeGlyph; 4]>::new(); 95];
+            let mut piece = String::new();
+            for (ix, &byte) in units.iter().enumerate() {
+                piece.clear();
+                piece.push(byte as char);
+                piece.push_str(spaces);
+                let Some(glyphs) = self.probe_glyphs(&piece, font_id, font_size, ix > 0) else {
+                    return 0;
+                };
+                if ix > 0 {
+                    after_space[(byte - b' ') as usize] = glyphs;
+                } else {
+                    first = glyphs;
+                }
+            }
+            let mut text = String::with_capacity(units.len() * (1 + spaces.len()));
+            for &byte in &units {
+                text.push(byte as char);
+                text.push_str(spaces);
+            }
+            let Some(glyphs) = self.probe_glyphs(&text, font_id, font_size, false) else {
+                return 0;
+            };
+            let mut glyphs = glyphs.into_iter().peekable();
+            let piece_len = 1 + spaces.len();
+            for (ix, &byte) in units.iter().enumerate() {
+                let (start, end) = (ix * piece_len, (ix + 1) * piece_len);
+                let expected = if ix == 0 {
+                    &first
+                } else {
+                    &after_space[(byte - b' ') as usize]
+                };
+                let mut matches = true;
+                let mut count = 0;
+                while let Some(glyph) = glyphs.next_if(|glyph| glyph.index < end) {
+                    let relative = ProbeGlyph {
+                        index: glyph.index.wrapping_sub(start),
+                        ..glyph
+                    };
+                    matches &= glyph.index >= start && expected.get(count) == Some(&relative);
+                    count += 1;
+                }
+                if !matches || count != expected.len() {
+                    cuts &= !(1 << (byte - b' '));
+                    if let Some(&next) = units.get(ix + 1) {
+                        cuts &= !(1 << (next - b' '));
+                    }
+                }
+            }
+        }
+        cuts
+    }
+
+    /// The glyphs of text in one font shaped on its own or after a space (whose glyph is
+    /// left out), or `None` if CoreText did not position them at the running sum of their
+    /// advances, did not keep them in string order, or joined the space to the text, which
+    /// every cut assumes it does not.
+    fn probe_glyphs(
+        &mut self,
+        text: &str,
+        font_id: FontId,
+        font_size: Pixels,
+        after_space: bool,
+    ) -> Option<SmallVec<[ProbeGlyph; 4]>> {
+        let line = self.line_alone(text, font_id, font_size, after_space);
+        let mut glyphs = SmallVec::<[ProbeGlyph; 4]>::new();
+        let mut x = 0.0f64;
+        for glyph_run in line.glyph_runs().iter() {
+            let font_id = self.font_id_for_run(&glyph_run);
+            let indices = glyph_run.string_indices();
+            let advances = &mut self.run_advances;
+            advances.clear();
+            advances.resize(indices.len(), CGSize::new(0., 0.));
+            // SAFETY: `advances` has room for every glyph of the run, which a range of
+            // length zero asks for.
+            unsafe {
+                CTRunGetAdvances(
+                    glyph_run.as_concrete_TypeRef(),
+                    CFRange::init(0, 0),
+                    advances.as_mut_ptr(),
+                );
+            }
+            for (((&id, position), &index), advance) in glyph_run
+                .glyphs()
+                .iter()
+                .zip(glyph_run.positions().iter())
+                .zip(indices.iter())
+                .zip(advances.iter())
+            {
+                let index = usize::try_from(index).ok()?;
+                if position.x.to_bits() != x.to_bits()
+                    || glyphs
+                        .last()
+                        .is_some_and(|last: &ProbeGlyph| last.index > index)
+                {
+                    return None;
+                }
+                x += advance.width;
+                glyphs.push(ProbeGlyph {
+                    font_id,
+                    id,
+                    index,
+                    advance: advance.width.to_bits(),
+                    y: position.y.to_bits(),
+                });
+            }
+        }
+        if after_space {
+            if glyphs.len() < 2 || glyphs[0].index != 0 || glyphs[1].index != 1 {
+                return None;
+            }
+            glyphs.remove(0);
+            for glyph in &mut glyphs {
+                glyph.index -= 1;
+            }
+        }
+        Some(glyphs)
     }
 
     fn font_id_for_run(&mut self, run: &CTRun) -> FontId {
@@ -1217,8 +1430,8 @@ mod lenient_font_attributes {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_RUN_LAYOUT_BYTES, MAX_RUN_LAYOUT_LINE_LEN, MAX_RUN_LAYOUTS, MAX_SIZED_FONTS,
-        run_font_size, run_layouts_compose, set_run_layout_key,
+        ALL_SPACE_CUTS, MAX_RUN_LAYOUT_BYTES, MAX_RUN_LAYOUT_LINE_LEN, MAX_RUN_LAYOUTS,
+        MAX_SIZED_FONTS, run_font_size, run_layouts_compose, set_run_layout_key,
     };
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
@@ -1881,6 +2094,292 @@ mod tests {
             whole_only > 300,
             "{whole_only} lines that runs do not compose"
         );
+    }
+
+    /// System fonts that every macOS install has, with and without kerning after a space,
+    /// with AAT and OpenType tables, and with contextual swashes (Zapfino, Snell Roundhand).
+    const SYSTEM_FONTS: &[&str] = &[
+        ".SystemUIFont",
+        "Helvetica",
+        "Helvetica Neue",
+        "Times",
+        "Menlo",
+        "Monaco",
+        "Courier",
+        "Georgia",
+        "Palatino",
+        "Arial",
+        "Avenir",
+        "Zapfino",
+        "Snell Roundhand",
+        "Apple Chancery",
+        "Savoye LET",
+        "Hoefler Text",
+        "Didot",
+        "Baskerville",
+        "Optima",
+        "Noteworthy",
+        "Chalkboard",
+        "Marker Felt",
+        "Papyrus",
+        "Bradley Hand",
+        "SignPainter",
+        "Copperplate",
+        "Futura",
+        "Gill Sans",
+        "Trebuchet MS",
+        "Verdana",
+        "Geneva",
+        "Lucida Grande",
+        "Andale Mono",
+        "Courier New",
+        "PT Sans",
+        "Rockwell",
+        "Skia",
+    ];
+
+    fn fonts_with_bundled() -> AppleTextSystem {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")
+                    .as_slice()
+                    .into(),
+                include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf")
+                    .as_slice()
+                    .into(),
+                include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf")
+                    .as_slice()
+                    .into(),
+            ])
+            .unwrap();
+        fonts
+    }
+
+    fn prose_font_ids(fonts: &AppleTextSystem) -> Vec<(&'static str, FontId)> {
+        let mut ids = vec![
+            ("Lilex", fonts.font_id(&font("Lilex")).unwrap()),
+            ("IBM Plex Sans", fonts.font_id(&font("IBM Plex Sans")).unwrap()),
+            ("IBM Plex Sans Italic", {
+                let mut italic = font("IBM Plex Sans");
+                italic.style = gpui::FontStyle::Italic;
+                fonts.font_id(&italic).unwrap()
+            }),
+        ];
+        ids.extend(
+            SYSTEM_FONTS
+                .iter()
+                .filter_map(|&name| Some((name, fonts.font_id(&font(name)).ok()?))),
+        );
+        assert!(ids.len() >= 14, "{ids:?}");
+        ids
+    }
+
+    /// A line of generated prose: words that kern or form ligatures, capitals that fonts kern
+    /// after a space, punctuation, quotes, digits, code, and runs of one to three spaces,
+    /// sometimes at the start or the end.
+    fn prose_line(rng: &mut XorShift, words: usize) -> String {
+        const WORDS: &[&str] = &[
+            "the", "of", "and", "to", "in", "is", "that", "it", "for", "on", "with", "as",
+            "office", "affinity", "flow", "waffle", "AVATAR", "To", "Today", "Yes", "You",
+            "Very", "Water", "With", "LTV", "Pay", "Fly", "Just", "A", "T", "Y", "V", "W", "a",
+            "(see", "below),", "e.g.", "i.e.,", "\"quoted\"", "'single'", "it's", "don't",
+            "1,234.5", "42%", "$10", "#3", "x+y=z", "->", "=>", "<=", "!=", "::", "--", "...",
+            "foo_bar()", "`code`", "[link](url)", "*em*", "~tilde~", "@user", "C++", "{x}",
+            "a/b", "|pipe|", "^", "?", "!", ";", ":", "www", "fi", "ffl", "Th", "st", "ct",
+        ];
+        let mut line = String::new();
+        if rng.below(8) == 0 {
+            line.push_str(&" ".repeat(1 + rng.below(3)));
+        }
+        for ix in 0..words {
+            line.push_str(WORDS[rng.below(WORDS.len())]);
+            if ix + 1 < words || rng.below(4) == 0 {
+                line.push_str(match rng.below(10) {
+                    0 => "  ",
+                    1 => "   ",
+                    _ => " ",
+                });
+            }
+        }
+        line
+    }
+
+    /// Cut positions of a run of printable ASCII where `cuts` allows them.
+    fn cut_positions(text: &str, cuts: u128) -> Vec<usize> {
+        let bytes = text.as_bytes();
+        (1..bytes.len())
+            .filter(|&ix| {
+                bytes[ix - 1] == b' ' && bytes[ix] != b' ' && cuts & (1 << (bytes[ix] - b' ')) != 0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_space_cuts_refuse_spaces_that_kern() {
+        let fonts = fonts_with_bundled();
+        let ids = prose_font_ids(&fonts);
+        let bit = |byte: u8| 1u128 << (byte - b' ');
+        let mut state = fonts.0.write();
+        for size in [11., 14., 24.] {
+            for &(name, font_id) in &ids {
+                let cuts = state.space_cuts(font_id, px(size));
+                assert_eq!(cuts & !ALL_SPACE_CUTS, 0, "{name} {size}");
+                let refused = (b'!'..=b'~')
+                    .filter(|&byte| cuts & bit(byte) == 0)
+                    .map(char::from)
+                    .collect::<String>();
+                let must_refuse = match name {
+                    "Helvetica" | "Arial" => "ATY",
+                    "Times" => "ATVWY",
+                    "Palatino" => "AY",
+                    _ => "",
+                };
+                for byte in must_refuse.bytes() {
+                    assert_eq!(cuts & bit(byte), 0, "{name} {size}: refuses {refused:?}");
+                }
+                match name {
+                    "Lilex" | "IBM Plex Sans" | "IBM Plex Sans Italic" | "Menlo" | ".SystemUIFont"
+                    | "Helvetica Neue" | "Georgia" => {
+                        assert_eq!(cuts, ALL_SPACE_CUTS, "{name} {size}: refuses {refused:?}")
+                    }
+                    // Kerned capitals take only their neighbors in the probe along.
+                    "Helvetica" | "Arial" | "Times" | "Palatino" => {
+                        assert!(refused.len() <= 8, "{name} {size}: refuses {refused:?}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let probed = state.space_cuts.len();
+        assert_eq!(probed, 3 * ids.len());
+        state.space_cuts(ids[0].1, px(11.));
+        assert_eq!(state.space_cuts.len(), probed);
+        for step in probed..MAX_SIZED_FONTS {
+            state.space_cuts.insert((FontId(usize::MAX), step as u32), 0);
+        }
+        state.space_cuts(ids[0].1, px(10.5));
+        assert_eq!(state.space_cuts.len(), 1);
+    }
+
+    #[test]
+    fn test_space_cuts_split_runs_into_pieces_shaped_alone() {
+        let fonts = fonts_with_bundled();
+        let ids = prose_font_ids(&fonts);
+        let mut state = fonts.0.write();
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        let mut tested_cuts = 0;
+        for &(name, font_id) in &ids {
+            for size in [9., 11., 13.5, f32::next_up(14.), 16., 24., 32.] {
+                let cuts = state.space_cuts(font_id, px(size));
+                for _ in 0..12 {
+                    let words = 1 + rng.below(40);
+                    let text = prose_line(&mut rng, words);
+                    let positions = cut_positions(&text, cuts);
+                    tested_cuts += positions.len();
+                    let composed =
+                        compose_pieces(&mut state, &text, font_id, px(size), &positions, true);
+                    let whole = state
+                        .probe_glyphs(&text, font_id, px(size), false)
+                        .unwrap();
+                    assert_eq!(
+                        composed.as_slice(),
+                        whole.as_slice(),
+                        "{name} {size}: {text:?}"
+                    );
+
+                    // The run as `layout_line` lays it out whole, at the running sums.
+                    let layout = state.layout_whole_line(
+                        &text,
+                        px(size),
+                        &[FontRun {
+                            font_id,
+                            len: text.len(),
+                        }],
+                        false,
+                    );
+                    let mut x = 0.0f64;
+                    let glyphs = layout
+                        .runs
+                        .iter()
+                        .flat_map(|run| run.glyphs.iter().map(move |glyph| (run.font_id, glyph)));
+                    assert_eq!(glyphs.clone().count(), composed.len());
+                    for ((font_id, glyph), expected) in glyphs.zip(&composed) {
+                        assert_eq!(
+                            (font_id, glyph.id, glyph.index, f32::from(glyph.position.x)),
+                            (
+                                expected.font_id,
+                                GlyphId(expected.id as u32),
+                                expected.index,
+                                x as f32
+                            ),
+                            "{name} {size}: {text:?}"
+                        );
+                        x += f64::from_bits(expected.advance);
+                    }
+                }
+            }
+        }
+        assert!(tested_cuts > 20_000, "{tested_cuts} cuts tested");
+    }
+
+    /// The glyphs of a run of text in one font laid end to end from pieces cut at `cuts`,
+    /// each shaped on its own, after a space if `after_space` and it is not the first.
+    fn compose_pieces(
+        state: &mut super::AppleTextSystemState,
+        text: &str,
+        font_id: FontId,
+        font_size: Pixels,
+        cuts: &[usize],
+        after_space: bool,
+    ) -> Vec<super::ProbeGlyph> {
+        let mut glyphs = Vec::new();
+        let mut start = 0;
+        for &end in cuts.iter().chain([&text.len()]) {
+            let piece = state
+                .probe_glyphs(&text[start..end], font_id, font_size, after_space && start > 0)
+                .unwrap();
+            glyphs.extend(piece.into_iter().map(|glyph| super::ProbeGlyph {
+                index: glyph.index + start,
+                ..glyph
+            }));
+            start = end;
+        }
+        glyphs
+    }
+
+    /// The two ways a piece cut from a run can differ from the run, which the probe and
+    /// shaping pieces after a space are there for.
+    #[test]
+    fn test_space_cuts_guard_against_kerning_and_word_starts() {
+        let fonts = AppleTextSystem::new();
+        let mut state = fonts.0.write();
+        drop(state);
+        let helvetica = fonts.font_id(&font("Helvetica")).unwrap();
+        let zapfino = fonts.font_id(&font("Zapfino")).unwrap();
+        state = fonts.0.write();
+        let mut compose = |text: &str, font_id, cuts: &[usize], after_space: bool| {
+            compose_pieces(&mut state, text, font_id, px(16.), cuts, after_space)
+        };
+
+        // Helvetica kerns the space before `A`, so the first piece is narrower in the run.
+        let whole = compose("Say A word", helvetica, &[], true);
+        assert_ne!(compose("Say A word", helvetica, &[4], true), whole);
+        assert_eq!(compose("Say A word", helvetica, &[6], true), whole);
+        drop(compose);
+        let cuts = state.space_cuts(helvetica, px(16.));
+        assert_eq!(cut_positions("Say A word", cuts), [6]);
+        let mut compose = |text: &str, font_id, cuts: &[usize], after_space: bool| {
+            compose_pieces(&mut state, text, font_id, px(16.), cuts, after_space)
+        };
+
+        // Zapfino joins "the" into one glyph after a space, but not at the start of a line.
+        let whole = compose("$10 the end", zapfino, &[], true);
+        assert_ne!(compose("$10 the end", zapfino, &[4, 8], false), whole);
+        assert_eq!(compose("$10 the end", zapfino, &[4, 8], true), whole);
+        drop(compose);
+        let cuts = state.space_cuts(zapfino, px(16.));
+        assert_eq!(cut_positions("$10 the end", cuts), [4, 8]);
     }
 
     #[test]
