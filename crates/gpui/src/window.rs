@@ -1188,6 +1188,9 @@ pub(crate) struct Frame {
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
+    /// Each of `hitboxes` clipped to its content mask, at the same index: the area that hit
+    /// tests on every mouse event look in.
+    hitbox_hit_bounds: Vec<Bounds<Pixels>>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
@@ -1247,6 +1250,7 @@ impl Frame {
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
+            hitbox_hit_bounds: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
@@ -1280,6 +1284,7 @@ impl Frame {
         self.cursor_styles.clear();
         self.painted_images.clear();
         self.hitboxes.clear();
+        self.hitbox_hit_bounds.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
@@ -1316,8 +1321,7 @@ impl Frame {
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
-        for hitbox in self.hitboxes.iter().rev() {
-            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+        for (hitbox, bounds) in self.hitboxes.iter().zip(&self.hitbox_hit_bounds).rev() {
             if bounds.contains(&position) {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
@@ -4997,6 +5001,10 @@ impl Window {
                 .iter()
                 .cloned(),
         );
+        self.next_frame.hitbox_hit_bounds.extend_from_slice(
+            &self.rendered_frame.hitbox_hit_bounds
+                [range.start.hitboxes_index..range.end.hitboxes_index],
+        );
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
@@ -5276,6 +5284,9 @@ impl Window {
         let result = f(self);
         if result.is_err() {
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
+            self.next_frame
+                .hitbox_hit_bounds
+                .truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests
                 .truncate(index.tooltips_index);
@@ -6756,6 +6767,9 @@ impl Window {
             content_mask,
             behavior,
         };
+        self.next_frame
+            .hitbox_hit_bounds
+            .push(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
     }
@@ -13054,9 +13068,10 @@ mod inspector_tests {
 #[cfg(test)]
 mod mouse_listener_tests {
     use crate::{
-        AppContext as _, Context, DispatchPhase, Entity, IntoElement, Modifiers, MouseButton,
-        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PlatformInput, Render,
-        StyleRefinement, Styled as _, TestAppContext, Window, canvas, div, point, px,
+        AppContext as _, Context, DispatchPhase, Entity, InteractiveElement as _, IntoElement,
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+        PlatformInput, Render, StyleRefinement, Styled as _, TestAppContext, Window, canvas, div,
+        point, px,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -13175,6 +13190,64 @@ mod mouse_listener_tests {
                 cx.update(|window, cx| window.dispatch_event(event, cx));
             }
             assert_eq!(*log.borrow(), expected, "frame {frame}");
+        }
+    }
+
+    struct ClippedTarget {
+        clicks: Rc<RefCell<usize>>,
+    }
+
+    impl Render for ClippedTarget {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div().size_full().overflow_hidden().child(
+                div()
+                    .w(px(100.))
+                    .h(px(10.))
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        *clicks.borrow_mut() += 1
+                    }),
+            )
+        }
+    }
+
+    struct ClippedRoot {
+        target: Entity<ClippedTarget>,
+    }
+
+    impl Render for ClippedRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.target
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(50.)).h(px(10.))),
+            )
+        }
+    }
+
+    /// A hitbox only receives the mouse inside its content mask, also when a cached view
+    /// inserted it on an earlier frame.
+    #[gpui::test]
+    fn test_hit_test_clips_hitboxes_to_their_content_mask(cx: &mut TestAppContext) {
+        let clicks = Rc::new(RefCell::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| ClippedRoot {
+            target: cx.new(|_| ClippedTarget {
+                clicks: clicks.clone(),
+            }),
+        });
+        cx.run_until_parked();
+
+        for frame in 0..3 {
+            if frame > 0 {
+                cx.update(|_, cx| root.update(cx, |_, cx| cx.notify()));
+                cx.run_until_parked();
+            }
+            *clicks.borrow_mut() = 0;
+            cx.simulate_click(point(px(75.), px(5.)), Modifiers::none());
+            assert_eq!(*clicks.borrow(), 0, "clipped away, frame {frame}");
+            cx.simulate_click(point(px(25.), px(5.)), Modifiers::none());
+            assert_eq!(*clicks.borrow(), 1, "inside the mask, frame {frame}");
         }
     }
 }
