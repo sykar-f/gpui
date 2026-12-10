@@ -1192,7 +1192,8 @@ impl LineGlyphs {
         self.placed = true;
     }
 
-    /// Paints the glyphs of the line whose first row is at `origin_y`, as `paint_line` would.
+    /// Paints the glyphs of the line whose first row is at `origin_y` in a layer of their own,
+    /// as `paint_line` would.
     fn paint(
         &mut self,
         origin_y: Pixels,
@@ -1206,7 +1207,7 @@ impl LineGlyphs {
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
         let mut row = 0;
         let mut row_y = origin_y;
-        for glyph in &mut self.glyphs {
+        let glyphs = self.glyphs.iter_mut().filter_map(|glyph| {
             while row < glyph.row {
                 row_y += line_height;
                 row += 1;
@@ -1215,12 +1216,12 @@ impl LineGlyphs {
                 origin: point(glyph.x, row_y),
                 size: glyph.font_box,
             };
-            if max_glyph_bounds.intersects(&content_mask) {
+            max_glyph_bounds.intersects(&content_mask).then(|| {
                 let paint_y = (row_y + baseline_offset.y) + glyph.position_y;
-                window.paint_placed_glyph(context, &mut glyph.glyph, paint_y)?;
-            }
-        }
-        Ok(())
+                (&mut glyph.glyph, paint_y)
+            })
+        });
+        window.paint_placed_glyph_layer(context, glyphs)
     }
 }
 
@@ -1276,8 +1277,7 @@ fn paint_line_from_cache(
                     &mut context,
                 );
             }
-            let result =
-                window.paint_layer(|window| lines.paint(origin.y, line_height, window, &context));
+            let result = lines.paint(origin.y, line_height, window, &context);
             (lines, Some(result))
         }
         // Seen for the first time: only noted.
@@ -2084,7 +2084,8 @@ mod tests {
                                     let painted =
                                         painted_primitives(window, true, mask, &mut paint);
                                     LINE_GLYPH_CACHE_DISABLED.set(false);
-                                    painted
+                                    // What a later frame replays, layer summaries included.
+                                    (painted, window.next_frame.scene.describe_paint_operations())
                                 };
                                 let first = paint_with(cache_first);
                                 let second = paint_with(!cache_first);

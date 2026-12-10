@@ -63,6 +63,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: A `div` without hover, active, focus or group styles computes its style once per frame instead of once in each of its three phases.
 - gpui: Dropping a frame's `div`s skips their listener lists that never allocated.
 - gpui: A line of text painted two frames in a row keeps its placed glyphs and their atlas tiles, 128 bytes per glyph and 520 per line for the lines of the last two frames, and is repainted from them, also after scrolling vertically. Lines with underlines or strikethroughs are painted as before.
+- gpui: A cached line's glyph sprites are inserted into the scene as one layer in one pass instead of one by one.
 
 ### Fixed
 

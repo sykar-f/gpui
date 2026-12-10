@@ -55,6 +55,123 @@ struct Layer {
     has_animation: bool,
 }
 
+/// A layer being painted with [`Scene::insert_layer_sprite`]; see
+/// [`Scene::start_sprite_layer`].
+pub(crate) struct SpriteLayer {
+    /// The index of the layer's [`PaintOperation::StartLayer`].
+    start: usize,
+    /// Whether the layer is inserted as it is painted, rather than opened with
+    /// [`Scene::push_layer`] inside another layer. Only then is the rest set.
+    direct: bool,
+    bounds: Bounds<ScaledPixels>,
+    max_kind: PrimitiveKind,
+    max_shared_kind: PrimitiveKind,
+    /// Where the layer's sprites start in each list.
+    monochrome_start: usize,
+    subpixel_start: usize,
+    polychrome_start: usize,
+}
+
+/// A sprite that [`Scene::insert_layer_sprite`] inserts.
+pub(crate) trait LayerSprite: Copy + Into<Primitive> {
+    const KIND: PrimitiveKind;
+    fn bounds(&self) -> &Bounds<ScaledPixels>;
+    fn content_mask(&self) -> &ContentMask<ScaledPixels>;
+    fn transformation(&self) -> TransformationMatrix;
+    fn painted(self) -> PaintedPrimitive;
+    fn list(scene: &mut Scene) -> &mut Vec<Self>;
+}
+
+impl LayerSprite for MonochromeSprite {
+    const KIND: PrimitiveKind = PrimitiveKind::MonochromeSprite;
+
+    #[inline(always)]
+    fn bounds(&self) -> &Bounds<ScaledPixels> {
+        &self.bounds
+    }
+
+    #[inline(always)]
+    fn content_mask(&self) -> &ContentMask<ScaledPixels> {
+        &self.content_mask
+    }
+
+    #[inline(always)]
+    fn transformation(&self) -> TransformationMatrix {
+        self.transformation
+    }
+
+    #[inline(always)]
+    fn painted(self) -> PaintedPrimitive {
+        // An animation belongs to the scene, and its sprite can't be inserted
+        // with the layer's.
+        debug_assert_eq!(self.animation, SpriteAnimationId::NONE);
+        PaintedPrimitive::MonochromeSprite(self)
+    }
+
+    #[inline(always)]
+    fn list(scene: &mut Scene) -> &mut Vec<Self> {
+        &mut scene.monochrome_sprites
+    }
+}
+
+impl LayerSprite for SubpixelSprite {
+    const KIND: PrimitiveKind = PrimitiveKind::SubpixelSprite;
+
+    #[inline(always)]
+    fn bounds(&self) -> &Bounds<ScaledPixels> {
+        &self.bounds
+    }
+
+    #[inline(always)]
+    fn content_mask(&self) -> &ContentMask<ScaledPixels> {
+        &self.content_mask
+    }
+
+    #[inline(always)]
+    fn transformation(&self) -> TransformationMatrix {
+        self.transformation
+    }
+
+    #[inline(always)]
+    fn painted(self) -> PaintedPrimitive {
+        PaintedPrimitive::SubpixelSprite(self)
+    }
+
+    #[inline(always)]
+    fn list(scene: &mut Scene) -> &mut Vec<Self> {
+        &mut scene.subpixel_sprites
+    }
+}
+
+impl LayerSprite for PolychromeSprite {
+    const KIND: PrimitiveKind = PrimitiveKind::PolychromeSprite;
+
+    #[inline(always)]
+    fn bounds(&self) -> &Bounds<ScaledPixels> {
+        &self.bounds
+    }
+
+    #[inline(always)]
+    fn content_mask(&self) -> &ContentMask<ScaledPixels> {
+        &self.content_mask
+    }
+
+    #[inline(always)]
+    fn transformation(&self) -> TransformationMatrix {
+        TransformationMatrix::unit()
+    }
+
+    #[inline(always)]
+    fn painted(self) -> PaintedPrimitive {
+        PaintedPrimitive::PolychromeSprite(self)
+    }
+
+    #[inline(always)]
+    fn list(scene: &mut Scene) -> &mut Vec<Self> {
+        &mut scene.polychrome_sprites
+    }
+}
+
 /// What [`Scene::replay`] needs to insert a closed layer again without
 /// visiting its primitives one by one: everything [`Scene::insert_layer`]
 /// reads from a [`Layer`].
@@ -345,6 +462,131 @@ impl Scene {
                 Primitive::NativeView(native_view) => PaintedPrimitive::NativeView(native_view),
             }));
         true
+    }
+
+    /// Opens a layer for sprites painted with [`Self::insert_layer_sprite`], as
+    /// [`Self::push_layer`] does, until [`Self::finish_sprite_layer`] closes it.
+    ///
+    /// Nothing else may be painted into the scene until then. That lets a layer
+    /// opened outside any other be inserted as it is painted: each sprite goes
+    /// to its list right away, the layer's summary is kept in locals, and the
+    /// sprites get the layer's draw order once it is closed, which is what
+    /// closing the layer would do, without visiting the sprites again.
+    pub(crate) fn start_sprite_layer(&mut self) -> SpriteLayer {
+        let start = self.paint_operations.len();
+        // No layer is queued when none is open.
+        let direct = self.layer_stack.is_empty();
+        if direct {
+            debug_assert!(self.layers.is_empty());
+            self.paint_operations
+                .push(PaintOperation::StartLayer(LayerSummary::open()));
+        } else {
+            self.push_layer();
+        }
+        SpriteLayer {
+            start,
+            direct,
+            bounds: Bounds::default(),
+            max_kind: PrimitiveKind::Shadow,
+            max_shared_kind: PrimitiveKind::NativeView,
+            monochrome_start: self.monochrome_sprites.len(),
+            subpixel_start: self.subpixel_sprites.len(),
+            polychrome_start: self.polychrome_sprites.len(),
+        }
+    }
+
+    /// Inserts a sprite into a layer opened by [`Self::start_sprite_layer`], as
+    /// [`Self::insert_primitive`] would. The sprite must not be animated.
+    #[inline(always)]
+    pub(crate) fn insert_layer_sprite<S: LayerSprite>(
+        &mut self,
+        layer: &mut SpriteLayer,
+        sprite: S,
+    ) {
+        if !layer.direct {
+            self.try_insert_primitive(sprite.into());
+            return;
+        }
+        // As `try_insert_primitive` does it for a primitive in an open layer.
+        let clipped_bounds = sprite
+            .transformation()
+            .transform_bounds(*sprite.bounds())
+            .intersect(&sprite.content_mask().bounds);
+        if clipped_bounds.is_empty() {
+            return;
+        }
+        layer.bounds = layer.bounds.join(&clipped_bounds);
+        layer.max_kind = layer.max_kind.max(S::KIND);
+        layer.max_shared_kind = layer.max_shared_kind.min(S::KIND.max_shared_kind());
+        self.paint_operations
+            .push(PaintOperation::Primitive(sprite.painted()));
+        // Its draw order is set when the layer is closed.
+        S::list(self).push(sprite);
+    }
+
+    /// Closes a layer opened by [`Self::start_sprite_layer`], as
+    /// [`Self::pop_layer`] would.
+    pub(crate) fn finish_sprite_layer(&mut self, layer: SpriteLayer) {
+        if !layer.direct {
+            self.pop_layer();
+            return;
+        }
+        debug_assert!(self.layer_stack.is_empty());
+        // Every operation since the layer's start is a sprite that was kept.
+        let len = self.paint_operations.len() - layer.start - 1;
+        if let Ok(len) = u32::try_from(len)
+            && len != LayerSummary::OPEN
+        {
+            self.paint_operations[layer.start] = PaintOperation::StartLayer(LayerSummary {
+                bounds: layer.bounds,
+                max_kind: layer.max_kind,
+                max_shared_kind: layer.max_shared_kind,
+                len,
+            });
+        }
+        if len > 0 {
+            let order =
+                self.primitive_bounds
+                    .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
+            for sprite in &mut self.monochrome_sprites[layer.monochrome_start..] {
+                sprite.order = order;
+            }
+            for sprite in &mut self.subpixel_sprites[layer.subpixel_start..] {
+                sprite.order = order;
+            }
+            for sprite in &mut self.polychrome_sprites[layer.polychrome_start..] {
+                sprite.order = order;
+            }
+        }
+        self.paint_operations.push(PaintOperation::EndLayer);
+    }
+
+    /// The paint operations as a later frame replays them: each primitive's kind, bounds and
+    /// content mask, and each layer's summary.
+    #[cfg(test)]
+    pub(crate) fn describe_paint_operations(&self) -> Vec<String> {
+        self.paint_operations
+            .iter()
+            .map(|operation| match operation {
+                PaintOperation::Primitive(primitive) => {
+                    let primitive = self.primitive(primitive);
+                    format!(
+                        "{:?} {:?} {:?}",
+                        primitive.kind(),
+                        primitive.bounds(),
+                        primitive.content_mask()
+                    )
+                }
+                PaintOperation::StartLayer(summary) => format!(
+                    "start layer {:?} {:?} {:?} {:?}",
+                    summary.bounds,
+                    summary.max_kind,
+                    summary.max_shared_kind,
+                    summary.unit_len()
+                ),
+                PaintOperation::EndLayer => "end layer".to_string(),
+            })
+            .collect()
     }
 
     /// Clones a primitive of this scene's paint operations out of it.
@@ -1853,28 +2095,7 @@ mod tests {
 
     /// Everything of a scene that a renderer or the replay of a later frame reads.
     fn contents(scene: &Scene) -> Vec<String> {
-        let operations = scene
-            .paint_operations
-            .iter()
-            .map(|operation| match operation {
-                PaintOperation::Primitive(primitive) => {
-                    let primitive = scene.primitive(primitive);
-                    format!(
-                        "{:?} {:?} {:?}",
-                        primitive.kind(),
-                        primitive.bounds(),
-                        primitive.content_mask()
-                    )
-                }
-                PaintOperation::StartLayer(summary) => format!(
-                    "start layer {:?} {:?} {:?} {:?}",
-                    summary.bounds,
-                    summary.max_kind,
-                    summary.max_shared_kind,
-                    summary.unit_len()
-                ),
-                PaintOperation::EndLayer => "end layer".to_string(),
-            });
+        let operations = scene.describe_paint_operations().into_iter();
         operations
             .chain(scene.shadows.iter().map(|shadow| format!("{shadow:?}")))
             .chain(scene.quads.iter().map(|quad| format!("{quad:?}")))
@@ -1891,6 +2112,12 @@ mod tests {
             .chain(
                 scene
                     .monochrome_sprites
+                    .iter()
+                    .map(|sprite| format!("{sprite:?}")),
+            )
+            .chain(
+                scene
+                    .subpixel_sprites
                     .iter()
                     .map(|sprite| format!("{sprite:?}")),
             )
@@ -1995,6 +2222,110 @@ mod tests {
             );
         }
         assert!(replayed_layers_as_units > 500);
+    }
+
+    fn subpixel_sprite(x: f32, texture_index: u32) -> SubpixelSprite {
+        SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile: texture(texture_index, AtlasTextureKind::Subpixel),
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    /// Paints a layer of random sprites, some of them clipped away, either with
+    /// [`Scene::insert_layer_sprite`] or one by one in a plain layer.
+    fn paint_sprite_layer(scene: &mut Scene, rng: &mut StdRng, batched: bool) {
+        let mut layer = batched.then(|| scene.start_sprite_layer());
+        if !batched {
+            scene.push_layer();
+        }
+        for _ in 0..rng.random_range(0..8) {
+            let x = rng.random_range(0..12) as f32 * 4.;
+            let clip = |mut mask: ContentMask<ScaledPixels>, rng: &mut StdRng| {
+                match rng.random_range(0..6) {
+                    // Clipped away.
+                    0 => mask.bounds.origin.x += ScaledPixels(100.),
+                    // Partly clipped.
+                    1 => mask.bounds.size.width = ScaledPixels(3.),
+                    _ => {}
+                }
+                mask
+            };
+            macro_rules! insert {
+                ($sprite:expr) => {{
+                    let mut sprite = $sprite;
+                    sprite.content_mask = clip(sprite.content_mask, rng);
+                    match &mut layer {
+                        Some(layer) => scene.insert_layer_sprite(layer, sprite),
+                        None => scene.insert_primitive(sprite),
+                    }
+                }};
+            }
+            match rng.random_range(0..3) {
+                0 => insert!(monochrome_sprite(x, rng.random_range(0..2))),
+                1 => insert!(subpixel_sprite(x, rng.random_range(0..2))),
+                _ => insert!(polychrome_sprite(x, rng.random_range(0..2))),
+            }
+        }
+        match layer {
+            Some(layer) => scene.finish_sprite_layer(layer),
+            None => scene.pop_layer(),
+        }
+    }
+
+    #[test]
+    fn a_sprite_layer_matches_inserting_its_sprites_one_by_one() {
+        let mut nested_layers = 0;
+        for seed in 0..500 {
+            let mut paint = |batched: bool| {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let mut scene = Scene::default();
+                let mut depth = 0;
+                for _ in 0..30 {
+                    match rng.random_range(0..8) {
+                        0 if depth < 2 => {
+                            scene.push_layer();
+                            depth += 1;
+                        }
+                        1 if depth > 0 => {
+                            scene.pop_layer();
+                            depth -= 1;
+                        }
+                        2..5 => {
+                            nested_layers += (batched && depth > 0) as usize;
+                            paint_sprite_layer(&mut scene, &mut rng, batched);
+                        }
+                        _ => paint_randomly(&mut scene, &mut rng, 1),
+                    }
+                }
+                for _ in 0..depth {
+                    scene.pop_layer();
+                }
+                scene
+            };
+            let mut batched = paint(true);
+            let mut expected = paint(false);
+            assert_eq!(contents(&batched), contents(&expected), "seed {seed}");
+            batched.finish();
+            expected.finish();
+            assert_eq!(contents(&batched), contents(&expected), "seed {seed}");
+
+            // A later frame replays it the same.
+            let mut replayed = Scene::default();
+            replayed.replay(0..batched.len(), &batched);
+            let mut expected_replay = Scene::default();
+            paint_operations_again(&mut expected_replay, 0..expected.len(), &expected);
+            assert_eq!(
+                contents(&replayed),
+                contents(&expected_replay),
+                "seed {seed}"
+            );
+        }
+        assert!(nested_layers > 100);
     }
 
     #[test]

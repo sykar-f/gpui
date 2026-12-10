@@ -4,6 +4,7 @@ use crate::DebugFrameOverlayMode;
 use crate::Inspector;
 #[cfg(feature = "profiler")]
 use crate::profiler;
+use crate::scene::{LayerSprite, SpriteLayer};
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
@@ -5882,6 +5883,48 @@ impl Window {
         origin_y: Pixels,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
+        self.insert_placed_glyph(context, glyph, origin_y, None)
+    }
+
+    /// Paints glyphs placed by [`Self::place_glyph`] or [`Self::place_emoji`], each at its y,
+    /// into a layer of their own: the same as calling [`Self::paint_placed_glyph`] for each of
+    /// them inside [`Self::paint_layer`], with the layer's bookkeeping done once for the
+    /// glyphs rather than for each of them.
+    pub(crate) fn paint_placed_glyph_layer<'a>(
+        &mut self,
+        context: &GlyphPaintContext,
+        glyphs: impl IntoIterator<Item = (&'a mut PlacedGlyph, Pixels)>,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        let mut layer = self.next_frame.scene.start_sprite_layer();
+        let mut result = Ok(());
+        for (glyph, origin_y) in glyphs {
+            result = self.insert_placed_glyph(context, glyph, origin_y, Some(&mut layer));
+            if result.is_err() {
+                break;
+            }
+        }
+        // As `paint_layer` closes the layer when painting in it fails.
+        self.next_frame.scene.finish_sprite_layer(layer);
+        result
+    }
+
+    /// Inserts a placed glyph's sprite into the scene, or into `layer` when given.
+    #[inline(always)]
+    fn insert_placed_glyph(
+        &mut self,
+        context: &GlyphPaintContext,
+        glyph: &mut PlacedGlyph,
+        origin_y: Pixels,
+        layer: Option<&mut SpriteLayer>,
+    ) -> Result<()> {
+        #[inline(always)]
+        fn insert<S: LayerSprite>(scene: &mut Scene, layer: Option<&mut SpriteLayer>, sprite: S) {
+            match layer {
+                Some(layer) => scene.insert_layer_sprite(layer, sprite),
+                None => scene.insert_primitive(sprite),
+            }
+        }
 
         let scaled_y = origin_y.0 * context.scale_factor;
         let integer_y = if glyph.params.is_emoji {
@@ -5915,37 +5958,50 @@ impl Window {
             };
             let content_mask = context.content_mask;
 
+            let scene = &mut self.next_frame.scene;
             if glyph.params.is_emoji {
-                self.next_frame.scene.insert_primitive(PolychromeSprite {
-                    order: 0,
-                    pad: 0,
-                    grayscale: false.into(),
-                    bounds,
-                    corner_radii: Default::default(),
-                    content_mask,
-                    tile,
-                    opacity: context.element_opacity,
-                });
+                insert(
+                    scene,
+                    layer,
+                    PolychromeSprite {
+                        order: 0,
+                        pad: 0,
+                        grayscale: false.into(),
+                        bounds,
+                        corner_radii: Default::default(),
+                        content_mask,
+                        tile,
+                        opacity: context.element_opacity,
+                    },
+                );
             } else if glyph.params.subpixel_rendering {
-                self.next_frame.scene.insert_primitive(SubpixelSprite {
-                    order: 0,
-                    pad: 0,
-                    bounds,
-                    content_mask,
-                    color: glyph.color.opacity(context.element_opacity),
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
+                insert(
+                    scene,
+                    layer,
+                    SubpixelSprite {
+                        order: 0,
+                        pad: 0,
+                        bounds,
+                        content_mask,
+                        color: glyph.color.opacity(context.element_opacity),
+                        tile,
+                        transformation: TransformationMatrix::unit(),
+                    },
+                );
             } else {
-                self.next_frame.scene.insert_primitive(MonochromeSprite {
-                    order: 0,
-                    animation: SpriteAnimationId::NONE,
-                    bounds,
-                    content_mask,
-                    color: glyph.color.opacity(context.element_opacity),
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
+                insert(
+                    scene,
+                    layer,
+                    MonochromeSprite {
+                        order: 0,
+                        animation: SpriteAnimationId::NONE,
+                        bounds,
+                        content_mask,
+                        color: glyph.color.opacity(context.element_opacity),
+                        tile,
+                        transformation: TransformationMatrix::unit(),
+                    },
+                );
             }
         }
         Ok(())
