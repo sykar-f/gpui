@@ -643,7 +643,18 @@ const MAX_DENSE_FONT_METRICS: usize = 256;
 struct WindowFontCache {
     font_generation: usize,
     font_ids_by_font: FxHashMap<Font, FontId>,
+    /// The two fonts resolved last, the latest first, and their ids: the runs of a line,
+    /// and the lines shaped one after another, mostly use the same font or alternate
+    /// between two, which comparing finds sooner than hashing.
+    recent_fonts: [Option<(Font, FontId)>; 2],
     font_metrics: Vec<Option<FontMetrics>>,
+}
+
+impl WindowFontCache {
+    fn remember_recent_font(&mut self, font: &Font, font_id: FontId) {
+        self.recent_fonts[1] = Some((font.clone(), font_id));
+        self.recent_fonts.swap(0, 1);
+    }
 }
 
 /// The GPUI text layout subsystem.
@@ -669,6 +680,7 @@ impl WindowTextSystem {
             font_cache: RefCell::new(WindowFontCache {
                 font_generation,
                 font_ids_by_font: FxHashMap::default(),
+                recent_fonts: Default::default(),
                 font_metrics: Vec::new(),
             }),
             text_system,
@@ -682,9 +694,23 @@ impl WindowTextSystem {
             let mut cache = self.font_cache.borrow_mut();
             if cache.font_generation != generation {
                 cache.font_ids_by_font.clear();
+                cache.recent_fonts = Default::default();
                 cache.font_generation = generation;
             }
+            if let Some((recent_font, font_id)) = &cache.recent_fonts[0]
+                && recent_font == font
+            {
+                return *font_id;
+            }
+            if let Some((recent_font, font_id)) = &cache.recent_fonts[1]
+                && recent_font == font
+            {
+                let font_id = *font_id;
+                cache.recent_fonts.swap(0, 1);
+                return font_id;
+            }
             if let Some(&font_id) = cache.font_ids_by_font.get(font) {
+                cache.remember_recent_font(font, font_id);
                 return font_id;
             }
         }
@@ -693,6 +719,7 @@ impl WindowTextSystem {
         let mut cache = self.font_cache.borrow_mut();
         if cache.font_generation == self.font_generation() {
             cache.font_ids_by_font.insert(font.clone(), font_id);
+            cache.remember_recent_font(font, font_id);
         }
         font_id
     }
@@ -1517,6 +1544,66 @@ pub(crate) mod font_resolution_tests {
         ) -> TextRenderingMode {
             NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
         }
+    }
+
+    #[test]
+    fn window_text_system_resolves_alternating_fonts_like_the_text_system() {
+        let platform = Arc::new(CountingTextSystem::new(3));
+        let text_system = Arc::new(TextSystem::new(platform.clone()));
+        let window_text_system = WindowTextSystem::new(text_system.clone());
+        let fonts = [
+            font("Sans"),
+            font("Mono"),
+            Font {
+                weight: FontWeight::BOLD,
+                ..font("Sans")
+            },
+            Font {
+                features: FontFeatures(Arc::new(vec![("calt".into(), 0)])),
+                ..font("Sans")
+            },
+            Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["Mono".into()])),
+                ..font("Sans")
+            },
+        ];
+
+        // The platform gives each font, the first time it is asked, the next id.
+        for (index, font) in fonts.iter().enumerate() {
+            platform
+                .returned_font_id
+                .store(10 * (index + 1), Ordering::SeqCst);
+            assert_eq!(
+                window_text_system.resolve_font(font),
+                FontId(10 * (index + 1))
+            );
+        }
+        let calls = platform.font_id_calls.load(Ordering::SeqCst);
+        assert_eq!(calls, fonts.len());
+
+        // In any order, repeated or not, and with equal fonts built anew, the window
+        // resolves the same ids as the text system, without asking the platform again.
+        let order = [0, 0, 1, 0, 2, 2, 3, 4, 0, 4, 1, 1, 3];
+        for index in order {
+            let font = fonts[index].clone();
+            assert_eq!(
+                window_text_system.resolve_font(&font),
+                text_system.resolve_font(&font)
+            );
+            assert_eq!(
+                window_text_system.resolve_font(&font),
+                FontId(10 * (index + 1))
+            );
+        }
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), calls);
+
+        // Adding fonts may change what every font resolves to, the one resolved last too.
+        assert_eq!(window_text_system.resolve_font(&fonts[3]), FontId(40));
+        text_system.add_fonts(Vec::new()).unwrap();
+        platform.returned_font_id.store(99, Ordering::SeqCst);
+        assert_eq!(window_text_system.resolve_font(&fonts[3]), FontId(99));
+        assert_eq!(window_text_system.resolve_font(&fonts[0]), FontId(99));
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), calls + 2);
     }
 
     #[test]
