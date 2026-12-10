@@ -119,6 +119,8 @@ struct LayoutStats {
     composed_cut_lines: usize,
     /// Lines laid out whole because the rounding of their width was in doubt.
     width_fallbacks: usize,
+    /// Times `run_layouts` was cleared to make room.
+    run_layout_clears: usize,
 }
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
@@ -709,9 +711,10 @@ impl AppleTextSystemState {
             pieces.clear();
             self.cut_line(text, font_size, font_runs, &mut pieces);
             let layout = if text.len() > MAX_RUN_LAYOUT_LINE_LEN
-                && pieces
+                && (pieces
                     .iter()
                     .any(|piece| piece.end - piece.start > MAX_LONG_LINE_PIECE_LEN)
+                    || !fits_run_layouts(text, &pieces))
             {
                 self.layout_whole_line(text, font_size, font_runs, None)
             } else {
@@ -1345,6 +1348,10 @@ impl AppleTextSystemState {
                     || self.run_layout_bytes + bytes > MAX_RUN_LAYOUT_BYTES
                 {
                     self.run_layouts.clear();
+                    #[cfg(test)]
+                    {
+                        self.stats.run_layout_clears += 1;
+                    }
                     self.run_layout_bytes = 0;
                 }
                 self.run_layout_bytes += bytes;
@@ -1526,6 +1533,18 @@ fn run_layouts_compose(text: &str, font_runs: &[FontRun]) -> bool {
     !font_runs.is_empty()
         && font_runs.iter().all(|run| run.len > 0)
         && text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
+}
+
+/// Whether the pieces of a line fit in half of `run_layouts`. A line whose pieces would fill
+/// it, a paragraph of several thousand words, would clear it each time it is laid out, and
+/// every other line's runs with it, so it is laid out whole, as before runs were cut.
+/// Half leaves room for the runs of the other lines on screen.
+fn fits_run_layouts(text: &str, pieces: &[LinePiece]) -> bool {
+    // A piece's key is its font, size, mark and text; ASCII shapes into a glyph per byte at
+    // most, but for ligatures.
+    let key_overhead = std::mem::size_of::<u64>() + std::mem::size_of::<u32>() + 1;
+    let bytes = text.len() * (1 + std::mem::size_of::<RunGlyph>()) + pieces.len() * key_overhead;
+    pieces.len() <= MAX_RUN_LAYOUTS / 2 && bytes <= MAX_RUN_LAYOUT_BYTES / 2
 }
 
 /// The size `layout_whole_line` sets a run at when no run of the line is empty.
@@ -3113,6 +3132,47 @@ mod tests {
         ] {
             assert!(!run_layouts_compose(text, &runs(&[text.len()])), "{text:?}");
         }
+    }
+
+    /// A paragraph with more pieces than `run_layouts` holds is laid out whole without
+    /// caching its pieces, as before runs were cut, rather than clearing the cache, and so
+    /// every other line's runs, each time it is laid out.
+    #[test]
+    fn test_layout_line_lays_out_paragraphs_too_long_for_the_cache_whole() {
+        let fonts = fonts_with_bundled();
+        let font_id = fonts.font_id(&font("IBM Plex Sans")).unwrap();
+        let mut state = fonts.0.write();
+        let label = "A label that other lines share";
+        let label_runs = [FontRun {
+            font_id,
+            len: label.len(),
+        }];
+        state.layout_line(label, px(15.), &label_runs);
+
+        // Some 3600 different words, and a few streamed after them.
+        let mut text = (0..3600)
+            .map(|ix| format!("word{ix}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for step in 0..6 {
+            text.push_str([" more", " and", " then"][step % 3]);
+            let runs = [FontRun {
+                font_id,
+                len: text.len(),
+            }];
+            let (lines, clears) = (state.stats.core_text_lines, state.stats.run_layout_clears);
+            let layout = state.layout_line(&text, px(15.), &runs);
+            assert_eq!(state.stats.core_text_lines - lines, 1, "step {step}");
+            assert_eq!(state.stats.run_layout_clears, clears, "step {step}");
+            if step == 5 {
+                let whole = state.layout_whole_line(&text, px(15.), &runs, None);
+                assert_layouts_equal(&layout, &whole, &|| format!("step {step}"));
+            }
+        }
+        assert!(state.space_cuts.contains_key(&(font_id, 15f32.to_bits())));
+        let lines = state.stats.core_text_lines;
+        state.layout_line(label, px(15.), &label_runs);
+        assert_eq!(state.stats.core_text_lines, lines, "the label was evicted");
     }
 
     #[test]
