@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use crate::elements::div::InteractivityBox;
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size, SpriteAnimation,
@@ -17,7 +18,9 @@ use gpui_util::ResultExt;
 
 /// An SVG element.
 pub struct Svg {
-    interactivity: Interactivity,
+    // Kept out of line, as in a `Div`: builder methods move the `Svg` by value, and
+    // `Interactivity` is over a kilobyte.
+    interactivity: InteractivityBox,
     transformation: Option<TimedTransformation>,
     path: Option<SharedString>,
     external_path: Option<SharedString>,
@@ -28,8 +31,14 @@ pub struct Svg {
 /// Create a new SVG element.
 #[track_caller]
 pub fn svg() -> Svg {
+    #[allow(unused_mut)]
+    let mut interactivity = InteractivityBox::new();
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    {
+        interactivity.source_location = Some(core::panic::Location::caller());
+    }
     Svg {
-        interactivity: Interactivity::new(),
+        interactivity,
         transformation: None,
         path: None,
         external_path: None,
@@ -629,6 +638,72 @@ mod tests {
             })
         };
         (pose_after, renders)
+    }
+
+    /// Shows an SVG built while drawing, or one built before.
+    struct PrebuiltOrNotSvgView {
+        prebuilt: Option<crate::Svg>,
+    }
+
+    fn square_svg() -> crate::Svg {
+        svg()
+            .data(SQUARE_SVG)
+            .size(px(16.))
+            .text_color(red())
+            .hover(|style| style.text_color(crate::blue()))
+    }
+
+    impl Render for PrebuiltOrNotSvgView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let svg = self.prebuilt.take().unwrap_or_else(|| {
+                let svg = square_svg();
+                assert!(matches!(
+                    svg.interactivity,
+                    crate::elements::div::InteractivityBox::Arena(_)
+                ));
+                svg
+            });
+            div().p(px(4.)).child(svg)
+        }
+    }
+
+    #[crate::test]
+    fn svgs_paint_alike_wherever_their_interactivity_lives(cx: &mut TestAppContext) {
+        let painted = |prebuilt: bool, hovered: bool, cx: &mut TestAppContext| {
+            let prebuilt = prebuilt.then(square_svg);
+            if let Some(svg) = &prebuilt {
+                assert!(matches!(
+                    svg.interactivity,
+                    crate::elements::div::InteractivityBox::Heap(_)
+                ));
+            }
+            let window = cx.add_window(move |_, _| PrebuiltOrNotSvgView { prebuilt });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                if hovered {
+                    window.simulate_mouse_move(crate::point(px(10.), px(10.)), cx);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                }
+                window
+                    .rendered_frame
+                    .scene
+                    .monochrome_sprites
+                    .iter()
+                    .map(|sprite| (sprite.bounds, sprite.color))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+
+        let unhovered = painted(false, false, cx);
+        assert_eq!(unhovered.len(), 1);
+        assert_eq!(unhovered[0].1, red());
+        assert_eq!(painted(true, false, cx), unhovered);
+        let hovered = painted(false, true, cx);
+        assert_eq!(hovered.len(), 1);
+        assert_eq!(hovered[0].0, unhovered[0].0);
+        assert_eq!(hovered[0].1, crate::blue());
     }
 
     #[crate::test]

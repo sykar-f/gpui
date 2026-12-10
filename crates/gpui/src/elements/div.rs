@@ -1858,10 +1858,10 @@ pub fn div() -> Div {
     }
 }
 
-/// Where a [`Div`]'s [`Interactivity`] lives. Divs built while a frame is drawn, which is
-/// nearly all of them, use the element arena so they don't each cost a heap allocation;
-/// the arena outlives every element built during the frame.
-enum InteractivityBox {
+/// Where a [`Div`]'s (or an [`Svg`](crate::Svg)'s) [`Interactivity`] lives. Elements built
+/// while a frame is drawn, which is nearly all of them, use the element arena so they don't
+/// each cost a heap allocation; the arena outlives every element built during the frame.
+pub(crate) enum InteractivityBox {
     Arena(crate::ArenaBox<ArenaInteractivity>),
     Heap(Box<Interactivity>),
 }
@@ -1870,7 +1870,7 @@ impl InteractivityBox {
     /// Builds the `Interactivity` in place, since moving one in would copy over a kilobyte.
     /// That relies on `Interactivity::with_base_style` being inlined into the arena's writer.
     #[inline]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         if crate::window::draw_in_progress() {
             let base_style = pooled_style_refinement();
             Self::Arena(crate::window::with_element_arena(|arena| {
@@ -1943,7 +1943,7 @@ fn forget_computed_style(computed_style: &mut Option<ComputedStyle>) {
 
 /// An [`Interactivity`] in the element arena. Dropping it returns its `base_style` box to
 /// a per-thread pool, so the divs of the next frame reuse it instead of allocating.
-struct ArenaInteractivity {
+pub(crate) struct ArenaInteractivity {
     interactivity: ManuallyDrop<Interactivity>,
     /// The style computed when the div was laid out this frame, kept for prepaint and
     /// paint when they would compute the same one (see
