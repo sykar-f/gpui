@@ -951,9 +951,12 @@ const MAX_SPARE_GLYPHS: usize = 16_384;
 ///
 /// Lines stay where they are in the map while they are painted frame after frame: an entry is
 /// large, and moving it from one frame's map to the next cost more than looking it up.
+///
+/// The map holds each line's [`LineGlyphs`] in a box of its own: the map keeps an eighth of its
+/// buckets and up to a half after it grows free, which would each take a whole entry.
 #[derive(Default)]
 pub(crate) struct LineGlyphCache {
-    lines: FxHashMap<LineGlyphsKey, LineGlyphs>,
+    lines: FxHashMap<LineGlyphsKey, Box<LineGlyphs>>,
     spare_glyph_lists: Vec<Vec<LineGlyph>>,
     spare_glyphs: usize,
 }
@@ -994,6 +997,10 @@ impl LineGlyphCache {
         self.lines.len()
     }
 }
+
+// What the map of the line glyph cache takes per bucket, and what a line takes besides.
+const _: () = assert!(size_of::<(LineGlyphsKey, Box<LineGlyphs>)>() == 40);
+const _: () = assert!(size_of::<LineGlyphs>() == 520);
 
 /// What a line's glyphs are placed from on the x axis, but for what [`LineGlyphs::matches`]
 /// checks.
@@ -1262,10 +1269,10 @@ fn paint_line_from_cache(
     // into the window to place and paint glyphs.
     let mut cache = std::mem::take(&mut window.line_glyph_cache);
     let lines = match cache.lines.entry(key) {
-        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Occupied(entry) => &mut **entry.into_mut(),
         // Seen for the first time: only noted.
         Entry::Vacant(entry) => {
-            entry.insert(LineGlyphs {
+            entry.insert(Box::new(LineGlyphs {
                 layout: layout.clone(),
                 wrap_boundaries: SmallVec::new(),
                 decoration_runs: SmallVec::new(),
@@ -1274,7 +1281,7 @@ fn paint_line_from_cache(
                 placed: false,
                 painted: true,
                 glyphs: Vec::new(),
-            });
+            }));
             window.line_glyph_cache = cache;
             return None;
         }
