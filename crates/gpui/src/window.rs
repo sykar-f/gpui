@@ -6753,7 +6753,9 @@ impl Window {
                 Ok(data.raster_bytes(&raster)?.map(|bytes| (frame_size, bytes)))
             })?
         else {
-            return Err(anyhow!("image {:?} has no frame {frame_index}", data.id));
+            // The image could not produce its pixels again after the atlas evicted them, and
+            // reported why the first time.
+            return Ok(());
         };
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
@@ -13609,6 +13611,156 @@ mod tests {
         let tiles = draw_image_tile_sizes(cx);
         assert_eq!(tiles.len(), 1);
         assert!(is_raster_for(tiles[0], 160. * scale_factor), "{tiles:?}");
+    }
+
+    fn png_test_image(side: u32, color: [u8; 4]) -> Arc<crate::Image> {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(side, side, image::Rgba(color))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("PNG should encode");
+        Arc::new(crate::Image::from_bytes(crate::ImageFormat::Png, bytes))
+    }
+
+    fn loaded_image(
+        cx: &mut crate::VisualTestContext,
+        source: &crate::ImageSource,
+    ) -> Arc<RenderImage> {
+        cx.update(|window, cx| {
+            source
+                .get_data(None, window, cx)
+                .expect("image should be loaded")
+                .expect("image should decode")
+        })
+    }
+
+    #[allow(deprecated)]
+    fn holds_pixels(image: &RenderImage) -> bool {
+        image.holds_decoded_pixels() || image.as_bytes(0).is_some()
+    }
+
+    #[gpui::test]
+    fn test_decoded_image_is_painted_again_after_atlas_eviction(cx: &mut TestAppContext) {
+        let source_a = crate::ImageSource::from(png_test_image(8, [255, 0, 0, 255]));
+        let source_b = crate::ImageSource::from(png_test_image(8, [0, 0, 255, 255]));
+        let (view, cx) = cx.add_window_view(|window, _| {
+            window.set_max_inactive_image_atlas_bytes(0);
+            ImgTestView {
+                source: source_a.clone(),
+                sizes: vec![px(16.)],
+            }
+        });
+
+        assert_eq!(draw_image_tile_sizes(cx).len(), 1);
+        let image_a = loaded_image(cx, &source_a);
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image_a)));
+        assert!(
+            !holds_pixels(&image_a),
+            "the decoded pixels should be dropped once they are in the atlas"
+        );
+
+        // Painting another image leaves `image_a` inactive, and the budget of zero evicts it.
+        view.update(cx, |view, cx| {
+            view.source = source_b.clone();
+            cx.notify();
+        });
+        assert_eq!(draw_image_tile_sizes(cx).len(), 1);
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image_a)));
+
+        view.update(cx, |view, cx| {
+            view.source = source_a.clone();
+            cx.notify();
+        });
+        let tiles = draw_image_tile_sizes(cx);
+        assert_eq!(tiles, vec![size(DevicePixels(8), DevicePixels(8))]);
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image_a)));
+        assert!(!holds_pixels(&image_a));
+        // The pixels can still be read, by decoding them again.
+        let pixels = image_a.pixels(0).expect("pixels should decode again");
+        assert_eq!(&pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[gpui::test]
+    fn test_two_windows_paint_the_same_decoded_image(cx: &mut TestAppContext) {
+        let source = crate::ImageSource::from(png_test_image(8, [0, 255, 0, 255]));
+        let window_a = cx.add_window(|_, _| ImgTestView {
+            source: source.clone(),
+            sizes: vec![px(16.)],
+        });
+        let window_b = cx.add_window(|_, _| ImgTestView {
+            source: source.clone(),
+            sizes: vec![px(16.)],
+        });
+        let cx_a = &mut crate::VisualTestContext::from_window(window_a.into(), cx);
+        let cx_b = &mut crate::VisualTestContext::from_window(window_b.into(), cx);
+        assert_eq!(draw_image_tile_sizes(cx_a).len(), 1);
+        let image = loaded_image(cx_a, &source);
+        assert!(!holds_pixels(&image));
+
+        assert_eq!(
+            draw_image_tile_sizes(cx_b),
+            vec![size(DevicePixels(8), DevicePixels(8))]
+        );
+        assert!(Arc::ptr_eq(&image, &loaded_image(cx_b, &source)));
+        assert!(cx_b.update(|window, _| window.has_image_atlas_entry(&image)));
+        assert!(!holds_pixels(&image));
+
+        // The first window still has its own tile.
+        assert_eq!(draw_image_tile_sizes(cx_a).len(), 1);
+        assert!(cx_a.update(|window, _| window.has_image_atlas_entry(&image)));
+    }
+
+    #[gpui::test]
+    fn test_image_that_fails_to_decode_again_is_skipped(cx: &mut TestAppContext) {
+        let decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let image = Arc::new(
+            RenderImage::decode(Box::new({
+                let decodes = decodes.clone();
+                move || {
+                    if decodes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Ok(SmallVec::from_elem(
+                            image::Frame::new(image::RgbaImage::new(8, 8)),
+                            1,
+                        ))
+                    } else {
+                        Err(anyhow::anyhow!("the image's source is gone"))
+                    }
+                }
+            }))
+            .expect("first decode succeeds"),
+        );
+        let other = make_test_render_image(1, 8, 8);
+        let (view, cx) = cx.add_window_view(|window, _| {
+            window.set_max_inactive_image_atlas_bytes(0);
+            ImgTestView {
+                source: image.clone().into(),
+                sizes: vec![px(16.)],
+            }
+        });
+        assert_eq!(draw_image_tile_sizes(cx).len(), 1);
+
+        view.update(cx, |view, cx| {
+            view.source = other.clone().into();
+            cx.notify();
+        });
+        assert_eq!(draw_image_tile_sizes(cx).len(), 1);
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
+
+        view.update(cx, |view, cx| {
+            view.source = image.clone().into();
+            cx.notify();
+        });
+        assert!(draw_image_tile_sizes(cx).is_empty());
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
+        // A failed decode is not retried in every frame.
+        let decodes_after_failure = decodes.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(draw_image_tile_sizes(cx).is_empty());
+        assert_eq!(
+            decodes.load(std::sync::atomic::Ordering::SeqCst),
+            decodes_after_failure
+        );
     }
 
     #[gpui::test]

@@ -2,6 +2,7 @@ use crate::{
     DevicePixels, MAX_SVG_RASTER_SIZE, ParsedSvg, Pixels, Result, SMOOTH_SVG_SCALE_FACTOR,
     SharedString, Size, SvgSize, size,
 };
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use image::{Delay, Frame};
@@ -9,7 +10,7 @@ use std::{
     borrow::Cow,
     fmt,
     hash::Hash,
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
 
 /// A source of assets for this app to use.
@@ -54,8 +55,41 @@ pub struct RenderImage {
 enum ImageData {
     /// Pixels the image was created with, kept for as long as the image lives.
     Frames(SmallVec<[Frame; 1]>),
+    /// A still image that `img()` decoded, whose pixels are dropped once they are in an atlas
+    /// and decoded again from what it was loaded from when an atlas needs them again.
+    Decoded(DecodedImage),
     /// An SVG that `img()` loaded, kept parsed and rasterized at the size each paint needs.
     Vector(VectorImage),
+}
+
+/// Decodes an image again: returns its frames, as it did when the image was loaded.
+pub(crate) type DecodeFrames = Box<dyn Fn() -> Result<SmallVec<[Frame; 1]>> + Send + Sync>;
+
+struct DecodedImage {
+    size: Size<DevicePixels>,
+    /// The pixels decoded on load, until the first upload to an atlas takes them.
+    pixels: Mutex<Option<Vec<u8>>>,
+    decode: DecodeFrames,
+    /// Set when decoding again failed, so a paint that cannot get the pixels gives up quietly
+    /// instead of decoding and logging in every frame.
+    decode_failed: AtomicBool,
+}
+
+impl DecodedImage {
+    /// Decodes the pixels again, checking that they are still the size the image was loaded at.
+    fn decode_again(&self) -> Result<Vec<u8>> {
+        let frame = (self.decode)()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("decoding the image again produced no frame"))?;
+        let (width, height) = frame.buffer().dimensions();
+        anyhow::ensure!(
+            size(DevicePixels::from(width), DevicePixels::from(height)) == self.size,
+            "decoding the image again produced {width}x{height} pixels instead of {:?}",
+            self.size
+        );
+        Ok(frame.into_buffer().into_raw())
+    }
 }
 
 struct VectorImage {
@@ -102,6 +136,30 @@ impl RenderImage {
         }
     }
 
+    /// Decodes an image with `decode`. A still image keeps `decode` instead of its pixels once
+    /// they are uploaded, and calls it again when an atlas needs them; an animation keeps its
+    /// frames, which it needs while it plays.
+    pub(crate) fn decode(decode: DecodeFrames) -> Result<Self> {
+        let mut frames = decode()?;
+        let data = if frames.len() == 1 {
+            let frame = frames.pop().expect("one frame");
+            let (width, height) = frame.buffer().dimensions();
+            ImageData::Decoded(DecodedImage {
+                size: size(width.into(), height.into()),
+                pixels: Mutex::new(Some(frame.into_buffer().into_raw())),
+                decode,
+                decode_failed: AtomicBool::new(false),
+            })
+        } else {
+            ImageData::Frames(frames)
+        };
+        Ok(Self {
+            id: ImageId(NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
+            scale_factor: 1.0,
+            data,
+        })
+    }
+
     /// An image that keeps `svg` as a vector and rasterizes it at the size it is painted.
     pub(crate) fn from_svg(svg: ParsedSvg) -> Self {
         let size = svg.raster_size(SvgSize::ScaleFactor(SMOOTH_SVG_SCALE_FACTOR));
@@ -114,8 +172,9 @@ impl RenderImage {
 
     /// Convert this image into a byte slice.
     ///
-    /// Returns `None` for an SVG that `img()` loaded: GPUI keeps it as a vector and rasterizes
-    /// it at the size it is painted, so it has no pixels to borrow.
+    /// Returns `None` for an image that `img()` loaded, except an animation: GPUI keeps an SVG
+    /// as a vector and rasterizes it at the size it is painted, and drops the pixels of a still
+    /// image once they are uploaded, so it has no pixels to borrow.
     #[deprecated(
         note = "returns None for images that GPUI keeps without pixels; use `RenderImage::pixels`"
     )]
@@ -124,19 +183,31 @@ impl RenderImage {
             ImageData::Frames(frames) => frames
                 .get(frame_index)
                 .map(|frame| frame.buffer().as_raw().as_slice()),
-            ImageData::Vector(_) => None,
+            ImageData::Decoded(_) | ImageData::Vector(_) => None,
         }
     }
 
     /// The BGRA pixels of a frame, at [`Self::size`].
     ///
     /// Borrows the pixels the image was created with. An SVG that `img()` loaded is kept as
-    /// a vector, so it is rasterized for this call.
+    /// a vector, so it is rasterized for this call, and a still image that `img()` loaded is
+    /// decoded again if its pixels were dropped after they were uploaded.
     pub fn pixels(&self, frame_index: usize) -> Option<Cow<'_, [u8]>> {
         match &self.data {
             ImageData::Frames(frames) => frames
                 .get(frame_index)
                 .map(|frame| Cow::Borrowed(frame.buffer().as_raw().as_slice())),
+            ImageData::Decoded(_) if frame_index != 0 => None,
+            ImageData::Decoded(decoded) => {
+                if let Some(pixels) = decoded.pixels.lock().as_ref() {
+                    return Some(Cow::Owned(pixels.clone()));
+                }
+                decoded
+                    .decode_again()
+                    .map_err(|error| log::error!("failed to decode image again: {error}"))
+                    .ok()
+                    .map(Cow::Owned)
+            }
             ImageData::Vector(vector) => {
                 if frame_index != 0 {
                     return None;
@@ -161,8 +232,9 @@ impl RenderImage {
                     size(width.into(), height.into())
                 })
                 .unwrap_or_default(),
+            ImageData::Decoded(decoded) if frame_index == 0 => decoded.size,
             ImageData::Vector(vector) if frame_index == 0 => vector.size,
-            ImageData::Vector(_) => Size::default(),
+            ImageData::Decoded(_) | ImageData::Vector(_) => Size::default(),
         }
     }
 
@@ -180,8 +252,10 @@ impl RenderImage {
                 .get(frame_index)
                 .map(|frame| frame.delay())
                 .unwrap_or(missing_frame),
-            ImageData::Vector(_) if frame_index == 0 => Delay::from_numer_denom_ms(0, 1),
-            ImageData::Vector(_) => missing_frame,
+            ImageData::Decoded(_) | ImageData::Vector(_) if frame_index == 0 => {
+                Delay::from_numer_denom_ms(0, 1)
+            }
+            ImageData::Decoded(_) | ImageData::Vector(_) => missing_frame,
         }
     }
 
@@ -189,7 +263,7 @@ impl RenderImage {
     pub fn frame_count(&self) -> usize {
         match &self.data {
             ImageData::Frames(frames) => frames.len(),
-            ImageData::Vector(_) => 1,
+            ImageData::Decoded(_) | ImageData::Vector(_) => 1,
         }
     }
 
@@ -230,7 +304,7 @@ impl RenderImage {
                     scale,
                 }
             }
-            ImageData::Frames(_) => ImageRaster {
+            ImageData::Frames(_) | ImageData::Decoded(_) => ImageRaster {
                 params: RenderImageParams {
                     image_id: self.id,
                     frame_index,
@@ -241,12 +315,41 @@ impl RenderImage {
         }
     }
 
-    /// The pixels to upload for `raster`, as [`Self::raster`] returned it.
+    /// The pixels to upload for `raster`, as [`Self::raster`] returned it, or `None` if there
+    /// is nothing to paint. A still image that `img()` decoded hands over the pixels it was
+    /// loaded with, keeping none, and decodes them again for later uploads.
     pub(crate) fn raster_bytes(&self, raster: &ImageRaster) -> Result<Option<Cow<'_, [u8]>>> {
         match &self.data {
-            ImageData::Frames(frames) => Ok(frames
-                .get(raster.params.frame_index)
-                .map(|frame| Cow::Borrowed(frame.buffer().as_raw().as_slice()))),
+            ImageData::Frames(frames) => {
+                let frame = frames.get(raster.params.frame_index).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "image {:?} has no frame {}",
+                        self.id,
+                        raster.params.frame_index
+                    )
+                })?;
+                Ok(Some(Cow::Borrowed(frame.buffer().as_raw().as_slice())))
+            }
+            ImageData::Decoded(_) if raster.params.frame_index != 0 => Err(anyhow::anyhow!(
+                "image {:?} has no frame {}",
+                self.id,
+                raster.params.frame_index
+            )),
+            ImageData::Decoded(decoded) => {
+                if let Some(pixels) = decoded.pixels.lock().take() {
+                    return Ok(Some(Cow::Owned(pixels)));
+                }
+                if decoded.decode_failed.load(SeqCst) {
+                    return Ok(None);
+                }
+                match decoded.decode_again() {
+                    Ok(pixels) => Ok(Some(Cow::Owned(pixels))),
+                    Err(error) => {
+                        decoded.decode_failed.store(true, SeqCst);
+                        Err(error.context("decoding the image again for the atlas"))
+                    }
+                }
+            }
             ImageData::Vector(vector) => {
                 let (size, bytes) = vector
                     .svg
@@ -257,11 +360,20 @@ impl RenderImage {
         }
     }
 
+    /// Whether the image holds decoded pixels that it could drop and decode again.
+    #[cfg(test)]
+    pub(crate) fn holds_decoded_pixels(&self) -> bool {
+        match &self.data {
+            ImageData::Decoded(decoded) => decoded.pixels.lock().is_some(),
+            ImageData::Frames(_) | ImageData::Vector(_) => false,
+        }
+    }
+
     /// Whether a frame index in an atlas key belongs to this image's frame `frame_index`.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_raster_of_frame(&self, raster_frame_index: usize, frame_index: usize) -> bool {
         match &self.data {
-            ImageData::Frames(_) => raster_frame_index == frame_index,
+            ImageData::Frames(_) | ImageData::Decoded(_) => raster_frame_index == frame_index,
             ImageData::Vector(_) => frame_index == 0 && raster_frame_index & VECTOR_RASTER_KEY != 0,
         }
     }
@@ -271,6 +383,9 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let size = match &self.data {
             ImageData::Frames(frames) => frames.first().map(|f| f.buffer().dimensions()),
+            ImageData::Decoded(decoded) => {
+                Some((decoded.size.width.0 as u32, decoded.size.height.0 as u32))
+            }
             ImageData::Vector(vector) => {
                 Some((vector.size.width.0 as u32, vector.size.height.0 as u32))
             }

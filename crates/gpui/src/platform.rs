@@ -3745,7 +3745,17 @@ impl Image {
 
     /// Convert the clipboard image to an `ImageData` object.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
-        let frames = match self.format {
+        if self.format == ImageFormat::Svg {
+            return svg_renderer
+                .render_single_frame(&self.bytes, 1.0)
+                .map_err(Into::into);
+        }
+        Ok(Arc::new(RenderImage::new(self.decode_frames()?)))
+    }
+
+    /// Decodes the frames of an image in any format but SVG.
+    pub(crate) fn decode_frames(&self) -> Result<SmallVec<[Frame; 1]>> {
+        Ok(match self.format {
             ImageFormat::Gif => decode_gif_image(&self.bytes)?,
             ImageFormat::Png => decode_static_image(&self.bytes, image::ImageFormat::Png)?,
             ImageFormat::Jpeg => decode_static_image(&self.bytes, image::ImageFormat::Jpeg)?,
@@ -3753,15 +3763,9 @@ impl Image {
             ImageFormat::Bmp => decode_static_image(&self.bytes, image::ImageFormat::Bmp)?,
             ImageFormat::Tiff => decode_static_image(&self.bytes, image::ImageFormat::Tiff)?,
             ImageFormat::Ico => decode_static_image(&self.bytes, image::ImageFormat::Ico)?,
-            ImageFormat::Svg => {
-                return svg_renderer
-                    .render_single_frame(&self.bytes, 1.0)
-                    .map_err(Into::into);
-            }
+            ImageFormat::Svg => anyhow::bail!("an SVG has no frames to decode"),
             ImageFormat::Pnm => decode_static_image(&self.bytes, image::ImageFormat::Pnm)?,
-        };
-
-        Ok(Arc::new(RenderImage::new(frames)))
+        })
     }
 
     /// Get the format of the clipboard image

@@ -16,6 +16,7 @@ use http_client::{
 };
 use image::{ImageError, ImageFormat};
 use std::{
+    borrow::Cow,
     fs,
     io::{self, Read as _},
     ops::{Deref, DerefMut},
@@ -621,7 +622,8 @@ impl Asset for ImageDecoder {
                 let svg = renderer.parse_svg(&source.bytes)?;
                 return Ok(Arc::new(RenderImage::from_svg(svg)));
             }
-            source.to_image_data(renderer).map_err(Into::into)
+            let image = RenderImage::decode(Box::new(move || source.decode_frames()))?;
+            Ok(Arc::new(image))
         }
     }
 }
@@ -642,15 +644,17 @@ impl Asset for ImageAssetLoader {
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
         async move {
-            let bytes = match source.clone() {
-                Resource::Path(path) => read_local_image(&path, MAX_LOCAL_IMAGE_BYTES)?,
-                Resource::Uri(uri) => {
-                    fetch_remote_image(client, &uri, MAX_REMOTE_IMAGE_BYTES).await?
-                }
+            // Kept by a still image to decode its pixels again, so embedded assets stay
+            // borrowed rather than copied.
+            let bytes: Cow<'static, [u8]> = match source.clone() {
+                Resource::Path(path) => read_local_image(&path, MAX_LOCAL_IMAGE_BYTES)?.into(),
+                Resource::Uri(uri) => fetch_remote_image(client, &uri, MAX_REMOTE_IMAGE_BYTES)
+                    .await?
+                    .into(),
                 Resource::Embedded(path) => {
                     let data = asset_source.load(&path).ok().flatten();
                     if let Some(data) = data {
-                        data.to_vec()
+                        data
                     } else {
                         return Err(ImageCacheError::Asset(
                             format!("Embedded resource not found: {}", path).into(),
@@ -660,13 +664,12 @@ impl Asset for ImageAssetLoader {
             };
 
             if let Ok(format) = image::guess_format(&bytes) {
-                let data = match format {
-                    ImageFormat::Gif => decode_gif_image(&bytes)?,
-                    ImageFormat::WebP => decode_webp_image(&bytes)?,
-                    _ => decode_static_image(&bytes, format)?,
-                };
-
-                Ok(Arc::new(RenderImage::new(data)))
+                let image = RenderImage::decode(Box::new(move || match format {
+                    ImageFormat::Gif => decode_gif_image(&bytes),
+                    ImageFormat::WebP => decode_webp_image(&bytes),
+                    _ => decode_static_image(&bytes, format),
+                }))?;
+                Ok(Arc::new(image))
             } else {
                 // Keep the SVG as a vector: paint rasterizes it at the size it is drawn.
                 let svg = svg_renderer.parse_svg(&bytes)?;
