@@ -4409,13 +4409,36 @@ pub(crate) enum ActiveTooltip {
     Visible {
         tooltip: AnyTooltip,
         is_hoverable: bool,
+        showing: TooltipShowing,
     },
     /// Tooltip is visible and hoverable, but the mouse is no longer hovering. Currently delaying
     /// before hiding it.
     WaitingForHide {
         tooltip: AnyTooltip,
+        showing: TooltipShowing,
         _task: Task<()>,
     },
+}
+
+/// One showing of a tooltip, from when it is shown until it is hidden. The request its owner
+/// registers with the window while it is shown holds a weak reference to it.
+///
+/// A cached view keeps that request in what it recorded, and replays it in every frame that
+/// reuses the view, also once the tooltip is hidden and while it waits to be shown again: the
+/// request must then be skipped, not drawn as if the tooltip were still shown.
+pub(crate) type TooltipShowing = Rc<()>;
+
+/// Whether `active_tooltip` is the showing `showing` refers to, visible or waiting to be hidden.
+fn is_showing(active_tooltip: &Option<ActiveTooltip>, showing: &std::rc::Weak<()>) -> bool {
+    match active_tooltip {
+        Some(ActiveTooltip::Visible {
+            showing: current, ..
+        })
+        | Some(ActiveTooltip::WaitingForHide {
+            showing: current, ..
+        }) => std::ptr::eq(showing.as_ptr(), Rc::as_ptr(current)),
+        None | Some(ActiveTooltip::WaitingForShow { .. }) => false,
+    }
 }
 
 pub(crate) fn clear_active_tooltip(
@@ -4689,20 +4712,26 @@ fn show_tooltip(
     let new_tooltip = build_tooltip(window, cx).map(|(view, tooltip_is_hoverable)| {
         let weak_active_tooltip = Rc::downgrade(active_tooltip);
         let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
+        let showing = TooltipShowing::default();
+        let weak_showing = Rc::downgrade(&showing);
         ActiveTooltip::Visible {
             tooltip: AnyTooltip {
                 view,
                 mouse_position: window.mouse_position(),
                 check_visible_and_update: Rc::new(move |tooltip_bounds, window, cx| {
+                    let Some(active_tooltip) = weak_active_tooltip.upgrade() else {
+                        return false;
+                    };
+                    // A request from a showing that has ended, replayed by a cached view.
+                    if !is_showing(&active_tooltip.borrow(), &weak_showing) {
+                        return false;
+                    }
                     if long_press_tooltip_active
                         .as_ref()
                         .is_some_and(|active| active.get())
                     {
                         return true;
                     }
-                    let Some(active_tooltip) = weak_active_tooltip.upgrade() else {
-                        return false;
-                    };
                     handle_tooltip_check_visible_and_update(
                         &active_tooltip,
                         tooltip_is_hoverable,
@@ -4714,6 +4743,7 @@ fn show_tooltip(
                 }),
             },
             is_hoverable: tooltip_is_hoverable,
+            showing,
         }
     });
     let did_show = new_tooltip.is_some();
@@ -4740,27 +4770,31 @@ fn handle_tooltip_check_visible_and_update(
     enum Action {
         None,
         Hide,
-        ScheduleHide(AnyTooltip),
-        CancelHide(AnyTooltip),
+        ScheduleHide(AnyTooltip, TooltipShowing),
+        CancelHide(AnyTooltip, TooltipShowing),
     }
 
     let is_hovered = check_is_hovered(window)
         || (tooltip_is_hoverable && tooltip_bounds.contains(&window.mouse_position()));
     let action = match active_tooltip.borrow().as_ref() {
-        Some(ActiveTooltip::Visible { tooltip, .. }) => {
+        Some(ActiveTooltip::Visible {
+            tooltip, showing, ..
+        }) => {
             if is_hovered {
                 Action::None
             } else {
                 if tooltip_is_hoverable {
-                    Action::ScheduleHide(tooltip.clone())
+                    Action::ScheduleHide(tooltip.clone(), showing.clone())
                 } else {
                     Action::Hide
                 }
             }
         }
-        Some(ActiveTooltip::WaitingForHide { tooltip, .. }) => {
+        Some(ActiveTooltip::WaitingForHide {
+            tooltip, showing, ..
+        }) => {
             if is_hovered {
-                Action::CancelHide(tooltip.clone())
+                Action::CancelHide(tooltip.clone(), showing.clone())
             } else {
                 Action::None
             }
@@ -4771,7 +4805,7 @@ fn handle_tooltip_check_visible_and_update(
     match action {
         Action::None => {}
         Action::Hide => clear_active_tooltip(active_tooltip, window),
-        Action::ScheduleHide(tooltip) => {
+        Action::ScheduleHide(tooltip, showing) => {
             let delayed_hide_task = window.spawn(cx, {
                 let weak_active_tooltip = Rc::downgrade(active_tooltip);
                 async move |cx| {
@@ -4790,14 +4824,16 @@ fn handle_tooltip_check_visible_and_update(
                 .borrow_mut()
                 .replace(ActiveTooltip::WaitingForHide {
                     tooltip,
+                    showing,
                     _task: delayed_hide_task,
                 });
         }
-        Action::CancelHide(tooltip) => {
+        Action::CancelHide(tooltip, showing) => {
             // Cancel waiting to hide tooltip when it becomes hovered.
             active_tooltip.borrow_mut().replace(ActiveTooltip::Visible {
                 tooltip,
                 is_hoverable: true,
+                showing,
             });
         }
     }

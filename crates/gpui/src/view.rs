@@ -1768,4 +1768,131 @@ mod tests {
         assert!(!tooltip_shown(cx));
         assert_eq!(reader_renders.get(), reader_drawn);
     }
+
+    /// A cached view keeps the tooltip request it made while its tooltip was shown. Once
+    /// the tooltip is hidden, however that happens, a frame that reuses the view must not
+    /// show it again: coming back onto the element waits for the delay again.
+    #[gpui::test]
+    fn hidden_tooltip_is_not_shown_again_by_a_reused_cached_view(cx: &mut TestAppContext) {
+        struct TooltipView;
+
+        impl Render for TooltipView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).bg(rgb(0x00ffff))
+            }
+        }
+
+        struct Owner {
+            hoverable: bool,
+        }
+
+        impl Render for Owner {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let build = |_: &mut Window, cx: &mut crate::App| cx.new(|_| TooltipView).into();
+                let owner = div().id("owner").size_full().bg(rgb(0x808080));
+                if self.hoverable {
+                    owner.hoverable_tooltip(build)
+                } else {
+                    owner.tooltip(build)
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Hide {
+            MoveOff,
+            MouseDown,
+            Scroll,
+            /// A hoverable tooltip hides after a delay once the pointer moves off.
+            DelayedHide,
+            /// A tooltip shown by a long press, which it keeps showing whatever the
+            /// pointer does until the press ends, hidden by scrolling.
+            ScrollAfterLongPress,
+        }
+
+        let delay = std::time::Duration::from_secs(1);
+        for hide in [
+            Hide::MoveOff,
+            Hide::MouseDown,
+            Hide::Scroll,
+            Hide::DelayedHide,
+            Hide::ScrollAfterLongPress,
+        ] {
+            let hoverable = matches!(hide, Hide::DelayedHide);
+            let owner: AnyView = cx.new(|_| Owner { hoverable }).into();
+            let (window, _) = open_window_with_reader(vec![owner], cx);
+            draw(window, cx);
+            let tooltip_shown = |cx: &mut TestAppContext| {
+                painted_colors(window, cx).contains(&Hsla::from(rgb(0x00ffff)))
+            };
+
+            if let Hide::ScrollAfterLongPress = hide {
+                dispatch(
+                    window,
+                    crate::PlatformInput::LongPress(crate::LongPressEvent {
+                        phase: crate::TouchPhase::Started,
+                        start_position: crate::point(px(10.), px(10.)),
+                        position: crate::point(px(10.), px(10.)),
+                    }),
+                    cx,
+                );
+            } else {
+                dispatch(window, mouse_move(10., 10., None), cx);
+                draw(window, cx);
+                cx.executor().advance_clock(delay);
+                cx.run_until_parked();
+            }
+            draw(window, cx);
+            assert!(tooltip_shown(cx), "{hide:?}");
+
+            match hide {
+                Hide::MoveOff | Hide::DelayedHide => {
+                    dispatch(window, mouse_move(10., 150., None), cx);
+                }
+                Hide::MouseDown => dispatch(
+                    window,
+                    crate::PlatformInput::MouseDown(crate::MouseDownEvent {
+                        button: crate::MouseButton::Left,
+                        position: crate::point(px(10.), px(10.)),
+                        modifiers: crate::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                ),
+                Hide::Scroll | Hide::ScrollAfterLongPress => dispatch(
+                    window,
+                    crate::PlatformInput::Scroll(crate::ScrollEvent {
+                        position: crate::point(px(10.), px(10.)),
+                        delta: crate::ScrollDelta::Pixels(crate::point(px(0.), px(5.))),
+                        ..Default::default()
+                    }),
+                    cx,
+                ),
+            }
+            cx.run_until_parked();
+            draw(window, cx);
+            cx.executor().advance_clock(delay);
+            cx.run_until_parked();
+            draw(window, cx);
+            assert!(!tooltip_shown(cx), "{hide:?}");
+
+            // Back on the element, the tooltip waits for its delay, whatever frame comes.
+            dispatch(window, mouse_move(10., 12., None), cx);
+            draw(window, cx);
+            assert!(!tooltip_shown(cx), "{hide:?}");
+            // Leaving before the delay leaves nothing behind.
+            dispatch(window, mouse_move(10., 150., None), cx);
+            draw(window, cx);
+            assert!(!tooltip_shown(cx), "{hide:?}");
+
+            // And after the delay it shows again.
+            dispatch(window, mouse_move(10., 12., None), cx);
+            draw(window, cx);
+            cx.executor().advance_clock(delay);
+            cx.run_until_parked();
+            draw(window, cx);
+            assert!(tooltip_shown(cx), "{hide:?}");
+        }
+    }
 }

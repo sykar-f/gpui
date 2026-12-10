@@ -111,6 +111,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Changing the text rendering mode with `App::set_text_rendering_mode`, or the window's appearance, refreshes the windows, so cached views no longer keep glyphs rasterized in the old mode or what they drew for the old appearance until they are next notified.
 - gpui: Cached views no longer replay recorded output from a frame it doesn't belong to, which could panic in `reuse_prepaint` after an ancestor of a cached view was hidden and shown again.
 - gpui_platform_apple: A frame whose instances outgrew its buffer while other frames' completions shrank the shared instance buffer pool is no longer dropped with a misleading error about the 256 MiB maximum, which left the window showing a stale frame.
+- gpui: A tooltip hidden while its element is in a cached view no longer shows again at once, at its old position, when the pointer comes back onto the element and any frame reuses the view: it waits for its delay again. Nor does a tooltip shown by a long press stay after scrolling or a mouse down hides it.
 
 - gpui_platform_linux: Wayland layer-shell windows keep explicitly requested dimensions and use compositor suggestions only for dimensions requested as zero.
 - gpui: `#[gpui::bench]`, `bench_group!`, and `bench_main!` reach Criterion through gpui, so a benchmark crate no longer needs its own `criterion` dependency to use them. ([#286](https://github.com/zed-industries/gpui/pull/286))
