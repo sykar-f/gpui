@@ -39,12 +39,15 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Breaking changes
 
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
+- gpui: `RenderImage::as_bytes` is deprecated and returns `None` for an SVG that `img()` loaded, which GPUI now keeps without pixels. Use `RenderImage::pixels`, which borrows the pixels of other images and rasterizes such an SVG.
 
 ### Added
 
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui: `BenchWindowContext::simulate_presentation_request` asks a benchmark window to present its last frame again, as the platform does when the window is exposed, so benchmarks can measure frames that present without drawing.
 - gpui: `Scene::contents_id` identifies the primitives of a scene a window finished drawing, so a renderer asked to draw the same scene again can reuse what it uploaded for it. Scenes built outside a window have none. The id doesn't cover the sprites listed by `Scene::animated_sprites`, which the window moves before each present.
+- gpui: `RenderImage::pixels` returns the BGRA pixels of a frame for every kind of image.
+
 
 ### Changed
 
@@ -101,6 +104,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: A cached view nested in another cached view is reused when the outer view is drawn again, instead of always being drawn with it, so a notification redraws only the notified view, its ancestors and the cached views that read what was notified. A nested cached view that shows state it is never notified about, such as a global or data shared through an `Rc<RefCell<_>>` with its parent, now keeps showing it as it was when its parent is drawn again: notify its entity, or call `Window::refresh`, which still draws every view.
 - gpui: Moving an active drag redraws the window reusing cached views, instead of drawing every view again on each pointer move. The window is still refreshed when a drag starts or ends and when the pointer moves onto other hitboxes, where drag-over styles change; a cached view whose drawing depends on the pointer position within one hitbox during a drag must be notified, for example from `on_drag_move`.
 - gpui: Showing a tooltip draws again only the view that owns the tooltip's element, and hiding one only redraws the window, instead of refreshing the window and drawing every view again.
+- gpui: An SVG shown with `img()` is kept parsed and rasterized at the size it is painted, rounded up by at most 9%, instead of being kept as a bitmap at twice its own size and scaled on the GPU. Each size it is painted at has its own atlas tile, and rasterizing happens when it is first painted at that size rather than when it loads. A gallery of 30 thumbnails of 160 pixels, half of them SVGs of 480x480, goes from 220 MB to 107 MB of footprint, and its SVG thumbnails are no longer aliased.
+
 
 
 ### Fixed

@@ -1603,14 +1603,10 @@ impl WindowImageAtlasCache {
     fn record_painted(
         &mut self,
         data: &Arc<RenderImage>,
-        frame_index: usize,
+        params: RenderImageParams,
         texture_id: AtlasTextureId,
         bytes: usize,
     ) {
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
         self.live_images
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
@@ -1635,11 +1631,15 @@ impl WindowImageAtlasCache {
         rendered_painted: &[RenderImageParams],
         next_painted: &[RenderImageParams],
     ) {
-        for frame_index in 0..data.frame_count() {
-            let params = RenderImageParams {
-                image_id: data.id,
-                frame_index,
-            };
+        // A vector image has a raster for each size it was painted at, so drop every tile of
+        // the image rather than one per frame.
+        let image_tiles = self
+            .resident_tiles
+            .keys()
+            .filter(|params| params.image_id == data.id)
+            .copied()
+            .collect::<SmallVec<[RenderImageParams; 4]>>();
+        for params in image_tiles {
             if rendered_painted.contains(&params) || next_painted.contains(&params) {
                 if let Some(tile) = self.resident_tiles.get_mut(&params) {
                     tile.evict_when_inactive = true;
@@ -6733,27 +6733,28 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
-            image_id: data.id,
+        let scale_factor = self.scale_factor();
+        let raster = data.raster(
             frame_index,
-        };
-        let frame_size = data.size(frame_index);
+            size(
+                image_bounds.size.width.0 * scale_factor,
+                image_bounds.size.height.0 * scale_factor,
+            ),
+        );
+        let params = raster.params;
+        let frame_size = raster.size;
         let tile_bytes = (frame_size.width.0.max(0) as usize)
             .saturating_mul(frame_size.height.0.max(0) as usize)
             .saturating_mul(4);
 
-        let tile = self
+        let Some(tile) = self
             .sprite_atlas
             .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    frame_size,
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
+                Ok(data.raster_bytes(&raster)?.map(|bytes| (frame_size, bytes)))
             })?
-            .expect("Callback above only returns Some");
+        else {
+            return Err(anyhow!("image {:?} has no frame {frame_index}", data.id));
+        };
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
             self.sprite_atlas
@@ -6765,7 +6766,7 @@ impl Window {
 
         self.next_frame.painted_images.push(params);
         self.image_atlas_cache
-            .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
+            .record_painted(&data, params, tile.texture_id, frame_bytes);
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -6896,13 +6897,11 @@ impl Window {
     pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
         data.frame_count() > 0
             && (0..data.frame_count()).all(|frame_index| {
-                self.sprite_atlas.contains(
-                    &RenderImageParams {
-                        image_id: data.id,
-                        frame_index,
-                    }
-                    .into(),
-                )
+                self.image_atlas_cache.resident_tiles.keys().any(|params| {
+                    params.image_id == data.id
+                        && data.is_raster_of_frame(params.frame_index, frame_index)
+                        && self.sprite_atlas.contains(&(*params).into())
+                })
             })
     }
 
@@ -13351,13 +13350,13 @@ mod tests {
         let tile_a = atlas
             .insert_image_on_texture(params_a, 0)
             .expect("tile a inserted");
-        cache.record_painted(&image_a, 0, tile_a.texture_id, 8 * 8 * 4);
+        cache.record_painted(&image_a, params_a, tile_a.texture_id, 8 * 8 * 4);
         cache.finish_frame(&atlas, &[params_a]);
 
         let tile_b = atlas
             .insert_image_on_texture(params_b, 1)
             .expect("tile b inserted");
-        cache.record_painted(&image_b, 0, tile_b.texture_id, 8 * 8 * 4);
+        cache.record_painted(&image_b, params_b, tile_b.texture_id, 8 * 8 * 4);
         cache.finish_frame(&atlas, &[params_b]);
 
         assert!(atlas.contains(&AtlasKey::from(params_a)));
@@ -13509,6 +13508,141 @@ mod tests {
             .map(|_| image::Frame::new(image::RgbaImage::new(width, height)))
             .collect::<SmallVec<[image::Frame; 1]>>();
         Arc::new(RenderImage::new(frames))
+    }
+
+    /// Paints one `img()` of `source` per entry of `sizes`, each that many pixels square.
+    struct ImgTestView {
+        source: crate::ImageSource,
+        sizes: Vec<Pixels>,
+    }
+
+    impl Render for ImgTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().flex().children(
+                self.sizes
+                    .iter()
+                    .map(|size| crate::img(self.source.clone()).size(*size)),
+            )
+        }
+    }
+
+    fn svg_test_image(side: u32) -> Arc<crate::Image> {
+        Arc::new(crate::Image::from_bytes(
+            crate::ImageFormat::Svg,
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}"><rect width="{side}" height="{side}" fill="#38BDF8"/></svg>"##
+            )
+            .into_bytes(),
+        ))
+    }
+
+    /// Draws the window until the images it paints have loaded, and returns the size of the
+    /// atlas tile of every image sprite in the rendered frame.
+    fn draw_image_tile_sizes(cx: &mut crate::VisualTestContext) -> Vec<crate::Size<DevicePixels>> {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .iter()
+                .map(|sprite| sprite.tile.bounds.size)
+                .collect()
+        })
+    }
+
+    /// Whether `tile` is a raster for `painted` device pixels: at least that size, and at most
+    /// one raster scale step larger.
+    fn is_raster_for(tile: crate::Size<DevicePixels>, painted: f32) -> bool {
+        let max = painted * 2f32.powf(1. / 8.) + 1.;
+        let side = tile.width.0 as f32;
+        tile.width == tile.height && side >= painted.floor() && side <= max
+    }
+
+    #[gpui::test]
+    fn test_svg_image_is_rasterized_at_its_painted_size(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ImgTestView {
+            source: svg_test_image(480).into(),
+            sizes: vec![px(80.)],
+        });
+        let scale_factor = cx.update(|window, _| window.scale_factor());
+
+        let tiles = draw_image_tile_sizes(cx);
+        assert_eq!(tiles.len(), 1);
+        assert!(
+            is_raster_for(tiles[0], 80. * scale_factor),
+            "a 480px SVG painted at 80px should be rasterized near {}px, got {:?}",
+            80. * scale_factor,
+            tiles[0]
+        );
+    }
+
+    #[gpui::test]
+    fn test_svg_image_painted_at_two_sizes_gets_a_raster_for_each(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ImgTestView {
+            source: svg_test_image(24).into(),
+            sizes: vec![px(12.), px(200.)],
+        });
+        let scale_factor = cx.update(|window, _| window.scale_factor());
+
+        let tiles = draw_image_tile_sizes(cx);
+        assert_eq!(tiles.len(), 2);
+        assert!(is_raster_for(tiles[0], 12. * scale_factor), "{tiles:?}");
+        // Painted larger than its own size, the SVG is rasterized larger rather than scaled up.
+        assert!(is_raster_for(tiles[1], 200. * scale_factor), "{tiles:?}");
+    }
+
+    #[gpui::test]
+    fn test_svg_image_is_rasterized_again_when_scale_factor_changes(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ImgTestView {
+            source: svg_test_image(480).into(),
+            sizes: vec![px(80.)],
+        });
+        let scale_factor = cx.update(|window, _| window.scale_factor());
+        let tiles = draw_image_tile_sizes(cx);
+        assert!(is_raster_for(tiles[0], 80. * scale_factor), "{tiles:?}");
+
+        cx.update(|window, _| window.set_scale_factor(scale_factor * 2.));
+        let tiles = draw_image_tile_sizes(cx);
+        assert_eq!(tiles.len(), 1);
+        assert!(is_raster_for(tiles[0], 160. * scale_factor), "{tiles:?}");
+    }
+
+    #[gpui::test]
+    fn test_dropping_svg_image_removes_its_rasters_at_every_size(cx: &mut TestAppContext) {
+        let source = svg_test_image(24);
+        let (view, cx) = cx.add_window_view(|_, _| ImgTestView {
+            source: source.clone().into(),
+            sizes: vec![px(12.), px(200.)],
+        });
+        assert_eq!(draw_image_tile_sizes(cx).len(), 2);
+        let image = cx.update(|window, cx| {
+            crate::ImageSource::from(source.clone())
+                .get_data(None, window, cx)
+                .expect("image should be loaded")
+                .expect("image should decode")
+        });
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+
+        view.update(cx, |view, cx| {
+            view.sizes.clear();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, _| window.drop_image(image.clone()).unwrap());
+        cx.update(|window, _| {
+            assert!(!window.has_image_atlas_entry(&image));
+            assert!(
+                !window
+                    .image_atlas_cache
+                    .resident_tiles
+                    .keys()
+                    .any(|params| params.image_id == image.id)
+            );
+        });
     }
 }
 

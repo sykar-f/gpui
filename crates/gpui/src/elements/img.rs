@@ -615,7 +615,14 @@ impl Asset for ImageDecoder {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
-        async move { source.to_image_data(renderer).map_err(Into::into) }
+        async move {
+            if source.format == crate::ImageFormat::Svg {
+                // Keep the SVG as a vector: paint rasterizes it at the size it is drawn.
+                let svg = renderer.parse_svg(&source.bytes)?;
+                return Ok(Arc::new(RenderImage::from_svg(svg)));
+            }
+            source.to_image_data(renderer).map_err(Into::into)
+        }
     }
 }
 
@@ -632,8 +639,6 @@ impl Asset for ImageAssetLoader {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let client = cx.http_client();
-        // TODO: Can we make SVGs always rescale?
-        // let scale_factor = cx.scale_factor();
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
         async move {
@@ -663,9 +668,9 @@ impl Asset for ImageAssetLoader {
 
                 Ok(Arc::new(RenderImage::new(data)))
             } else {
-                svg_renderer
-                    .render_single_frame(&bytes, 1.0)
-                    .map_err(Into::into)
+                // Keep the SVG as a vector: paint rasterizes it at the size it is drawn.
+                let svg = svg_renderer.parse_svg(&bytes)?;
+                Ok(Arc::new(RenderImage::from_svg(svg)))
             }
         }
     }

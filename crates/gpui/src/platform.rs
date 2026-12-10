@@ -3854,7 +3854,7 @@ mod image_tests {
 
         assert_eq!(render_image.size(0), size(16.into(), 32.into()));
 
-        let bytes = render_image.as_bytes(0).unwrap();
+        let bytes = render_image.pixels(0).unwrap();
         assert_eq!(&bytes[..4], &[255, 255, 255, 255]);
         assert_eq!(&bytes[(16 * 32 - 1) * 4..], &[0, 0, 0, 255]);
     }
@@ -3870,7 +3870,7 @@ mod image_tests {
         );
 
         let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
-        let bytes = render_image.as_bytes(0).unwrap();
+        let bytes = render_image.pixels(0).unwrap();
 
         for pixel in bytes.chunks_exact(4) {
             assert_eq!(pixel, &[0xF8, 0xBD, 0x38, 0xFF]);

@@ -83,6 +83,10 @@ fn select_emoji_font(
 /// When rendering SVGs, we render them at twice the size to get a higher-quality result.
 pub const SMOOTH_SVG_SCALE_FACTOR: f32 = 2.;
 
+/// The largest width or height an SVG is rasterized at, to avoid texture allocation panics.
+/// Related issue: #56466
+pub(crate) const MAX_SVG_RASTER_SIZE: f32 = 8192.0;
+
 #[derive(Clone, PartialEq, Hash, Eq)]
 #[expect(missing_docs)]
 pub struct RenderSvgParams {
@@ -263,11 +267,13 @@ impl SvgRenderer {
                 SMOOTH_SVG_SCALE_FACTOR,
             ),
         };
-        let pixmap = rasterize_tree(&svg.0, size)?;
-        let mut buffer =
-            image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
-
-        swap_rgba_pa_to_bgra_pixels(&mut buffer);
+        let (pixel_size, bytes) = svg.rasterize_bgra(size)?;
+        let buffer = image::ImageBuffer::from_raw(
+            pixel_size.width.0 as u32,
+            pixel_size.height.0 as u32,
+            bytes,
+        )
+        .unwrap();
 
         let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
         image.scale_factor = image_scale_factor;
@@ -323,10 +329,39 @@ impl SvgRenderer {
     }
 }
 
-fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
-    // Cap the size of the rendered pixmap to avoid texture allocation panics
-    // Related issue: #56466
-    const MAX_SIZE: f32 = 8192.0;
+impl ParsedSvg {
+    /// The size of the SVG document, in its own units (logical pixels).
+    pub(crate) fn intrinsic_size(&self) -> Size<f32> {
+        let size = self.0.size();
+        Size::new(size.width(), size.height())
+    }
+
+    /// The size in device pixels that rasterizing at `size` produces.
+    pub(crate) fn raster_size(&self, size: SvgSize) -> Size<DevicePixels> {
+        let (width, height) = raster_dimensions(&self.0, size);
+        Size::new(DevicePixels(width as i32), DevicePixels(height as i32))
+    }
+
+    /// Rasterizes the SVG into premultiplied BGRA pixels, the format of image atlas tiles.
+    pub(crate) fn rasterize_bgra(
+        &self,
+        size: SvgSize,
+    ) -> Result<(Size<DevicePixels>, Vec<u8>), usvg::Error> {
+        let pixmap = rasterize_tree(&self.0, size)?;
+        let pixel_size = Size::new(
+            DevicePixels(pixmap.width() as i32),
+            DevicePixels(pixmap.height() as i32),
+        );
+        let mut bytes = pixmap.take();
+        swap_rgba_pa_to_bgra_pixels(&mut bytes);
+        Ok((pixel_size, bytes))
+    }
+}
+
+/// The width and height of the pixmap that rasterizing `tree` at `size` produces, before
+/// truncation to whole pixels.
+fn raster_dimensions(tree: &usvg::Tree, size: SvgSize) -> (f32, f32) {
+    const MAX_SIZE: f32 = MAX_SVG_RASTER_SIZE;
 
     let svg_size = tree.size();
     let (mut width, mut height) = match size {
@@ -347,6 +382,12 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
     let scale = (MAX_SIZE / width).min(MAX_SIZE / height).min(1.0);
     width *= scale;
     height *= scale;
+    (width, height)
+}
+
+fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
+    let svg_size = tree.size();
+    let (width, height) = raster_dimensions(tree, size);
 
     // Render the SVG to a pixmap with the specified width and height.
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
@@ -592,7 +633,7 @@ mod tests {
         assert_eq!(size, Size::new(DevicePixels(1600), DevicePixels(1066)));
         let rect_center_alpha = (880 * size.width.0 as usize + 1122) * 4 + 3;
         assert_eq!(
-            image.as_bytes(0).map(|bytes| bytes[rect_center_alpha]),
+            image.pixels(0).map(|bytes| bytes[rect_center_alpha]),
             Some(255)
         );
         Ok(())
