@@ -434,6 +434,8 @@ struct ViewElementCacheKey {
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
     opacity: f32,
+    /// Rems inside the view are resolved against it when the view is laid out.
+    rem_size: Pixels,
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -646,6 +648,7 @@ fn prepaint_view(
                 let content_mask = window.content_mask();
                 let text_style = window.text_style();
                 let opacity = window.element_opacity();
+                let rem_size = window.rem_size();
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
@@ -654,6 +657,7 @@ fn prepaint_view(
                         && element_state.cache_key.content_mask == content_mask
                         && element_state.cache_key.text_style == text_style
                         && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                        && element_state.cache_key.rem_size == rem_size
                 }) && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing;
                 if reusable && let Some(mut element_state) = element_state {
@@ -684,6 +688,7 @@ fn prepaint_view(
                     content_mask,
                     text_style,
                     opacity,
+                    rem_size,
                 };
                 let element_state = match element_state {
                     Some(mut element_state) => {
@@ -995,5 +1000,85 @@ mod tests {
             .expect("window should be open");
         draw(window.into(), cx);
         assert_eq!(readers(cx), 0);
+    }
+
+    /// A cached view around any other cached view.
+    struct Wrapper {
+        inner: AnyView,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Wrapper {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size_full().child(
+                self.inner
+                    .clone()
+                    .cached(StyleRefinement::default().size(px(50.))),
+            )
+        }
+    }
+
+    /// Opens a window whose root caches `inner`, directly or inside a `Wrapper`.
+    fn open_window(
+        inner: AnyView,
+        nested: bool,
+        cx: &mut TestAppContext,
+    ) -> crate::WindowHandle<Root> {
+        let child = if nested {
+            cx.new(|_| Wrapper {
+                inner,
+                renders: Rc::new(Cell::new(0)),
+            })
+            .into()
+        } else {
+            inner
+        };
+        cx.add_window(|_, _| Root { child: Some(child) })
+    }
+
+    /// The painted quads' widths in logical pixels.
+    fn painted_widths(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<f32> {
+        cx.update_window(window, |_, window, _| {
+            let scale_factor = window.scale_factor();
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .map(|quad| quad.bounds.size.width.0 / scale_factor)
+                .collect()
+        })
+        .expect("window should be open")
+    }
+
+    /// A cached view is drawn again when the rem size it would be drawn at changes.
+    #[gpui::test]
+    fn cached_view_follows_the_rem_size(cx: &mut TestAppContext) {
+        struct RemSized;
+
+        impl Render for RemSized {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(crate::rems(2.)).h(px(10.)).bg(rgb(0xff0000))
+            }
+        }
+
+        for nested in [false, true] {
+            let window = open_window(cx.new(|_| RemSized).into(), nested, cx);
+            window
+                .update(cx, |_, window, _| window.set_rem_size(px(10.)))
+                .expect("window should be open");
+            draw(window.into(), cx);
+            assert_eq!(painted_widths(window.into(), cx), [20.], "nested: {nested}");
+
+            window
+                .update(cx, |_, window, cx| {
+                    window.set_rem_size(px(20.));
+                    cx.notify();
+                })
+                .expect("window should be open");
+            draw(window.into(), cx);
+            assert_eq!(painted_widths(window.into(), cx), [40.], "nested: {nested}");
+        }
     }
 }
