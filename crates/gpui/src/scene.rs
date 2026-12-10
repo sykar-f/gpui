@@ -11,7 +11,15 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    collections::VecDeque,
+    fmt::Debug,
+    iter::Peekable,
+    num::NonZeroU64,
+    ops::Range,
+    rc::Rc,
+    slice,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -226,11 +234,52 @@ pub struct Scene {
     painted_surfaces: Vec<PaintSurface>,
     animations: Vec<SpriteAnimation>,
     sort_scratch: SortScratch,
+    contents_id: Option<SceneContentsId>,
+}
+
+/// Identifies the primitives of a scene that a window finished drawing, so a
+/// renderer asked to draw a scene with the same id again can reuse what it
+/// uploaded for it instead of writing every primitive again.
+///
+/// Two scenes with the same id hold the same primitives. A window gives each
+/// scene it finishes a new id, and a new one again whenever it moves the
+/// scene's animated sprites before a present, which is the only change it
+/// makes to a finished scene.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SceneContentsId(NonZeroU64);
+
+impl SceneContentsId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(NonZeroU64::new(id).expect("scene contents ids never wrap"))
+    }
 }
 
 #[expect(missing_docs)]
 impl Scene {
+    /// The id of what the scene holds, if a window finished it. A scene built
+    /// any other way has none, and renderers must upload it whenever they draw
+    /// it: its public lists can change without the scene knowing.
+    pub fn contents_id(&self) -> Option<SceneContentsId> {
+        self.contents_id
+    }
+
+    /// Gives the finished scene a new [`SceneContentsId`]. Only a window calls
+    /// this, after [`Self::finish`], on a scene nothing else can change.
+    pub(crate) fn assign_contents_id(&mut self) {
+        self.contents_id = Some(SceneContentsId::next());
+    }
+
+    /// Lets a renderer's tests give a scene they built a [`SceneContentsId`],
+    /// as a window does when it finishes drawing one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn assign_contents_id_for_test(&mut self) {
+        self.assign_contents_id();
+    }
+
     pub fn clear(&mut self) {
+        self.contents_id = None;
         self.paint_operations.clear();
         self.painted_paths.clear();
         self.painted_surfaces.clear();
@@ -281,6 +330,14 @@ impl Scene {
     /// Moves every animated sprite to its pose at `elapsed` time on the app's
     /// synced animation clock, without the scene being rebuilt.
     pub(crate) fn advance_animations(&mut self, elapsed: Duration) {
+        if self.animations.is_empty() {
+            return;
+        }
+        // The sprites change, so what a renderer uploaded for this scene no
+        // longer matches it.
+        if self.contents_id.is_some() {
+            self.assign_contents_id();
+        }
         for animation in &self.animations {
             let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
                 continue;
@@ -807,6 +864,7 @@ impl Scene {
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+        self.contents_id = None;
         let scratch = &mut self.sort_scratch;
         sort_in_place(&mut self.shadows, scratch, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, scratch, |quad| (quad.order, 0));

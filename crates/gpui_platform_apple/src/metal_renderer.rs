@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    ScaledPixels, Scene, SceneContentsId, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -94,6 +94,37 @@ struct InstanceBuffer {
 
 // SAFETY: Each buffer has one CPU writer and returns to the mutex-protected pool only after GPU completion.
 unsafe impl Send for InstanceBuffer {}
+
+/// An instance buffer a frame wrote, shared by everything that may still read it: the
+/// completion handler of every frame that draws from it, and the renderer while it keeps the
+/// buffer to draw the same scene again. The buffer goes back to the pool, where a writer can
+/// take it, only when the last of them lets go. So a buffer that an encoded frame or the
+/// renderer's reuse still refers to is never written to.
+struct PooledBuffer {
+    buffer: Option<InstanceBuffer>,
+    pool: Arc<Mutex<InstanceBufferPool>>,
+}
+
+// SAFETY: Nothing reads or writes the buffer through a `PooledBuffer`; it only hands the
+// buffer back to the mutex-protected pool when dropped, on whichever thread drops it last.
+unsafe impl Sync for PooledBuffer {}
+
+impl Drop for PooledBuffer {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            self.pool.lock().release(buffer);
+        }
+    }
+}
+
+/// The instances written for a scene that has a [`SceneContentsId`], kept to draw the same
+/// scene again without writing them again.
+struct RetainedInstances {
+    contents_id: SceneContentsId,
+    bindings: InstanceBindings,
+    buffer: Arc<PooledBuffer>,
+    frame_bytes: usize,
+}
 
 impl InstanceBufferPool {
     pub(crate) fn reset(&mut self, buffer_size: usize) {
@@ -321,6 +352,8 @@ pub struct MetalRenderer {
     pipelines: Arc<MetalPipelines>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+    /// What the last frame wrote, if its scene can be recognized when it is drawn again.
+    retained_instances: Option<RetainedInstances>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     /// Offscreen render target reused across `render_scene` calls when
@@ -472,6 +505,7 @@ impl MetalRenderer {
             pipelines,
             depth_texture: None,
             instance_buffer_pool,
+            retained_instances: None,
             sprite_atlas,
             core_video_texture_cache,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -578,23 +612,7 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let mut writer = InstanceBufferWriter::new(
-            &self.device,
-            &self.instance_buffer_pool,
-            self.is_unified_memory,
-        )?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
-            format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
-                scene.paths.len(),
-                scene.shadows.len(),
-                scene.quads.len(),
-                scene.underlines.len(),
-                scene.monochrome_sprites.len(),
-                scene.polychrome_sprites.len(),
-                scene.surfaces.len(),
-            )
-        })?;
+        let (instance_bindings, instance_buffer, frame_bytes) = self.instances_for(scene)?;
         let mut surface_textures = Vec::new();
         let command_buffer = self.draw_primitives_to_texture(
             scene,
@@ -606,16 +624,16 @@ impl MetalRenderer {
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        let frame_resources = Cell::new(Some((instance_buffer, surface_textures, atlas_frame)));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                if let Some(((instance_buffer, frame_bytes), _surface_textures, atlas_frame)) =
+                if let Some((instance_buffer, _surface_textures, atlas_frame)) =
                     frame_resources.take()
                 {
                     drop(atlas_frame);
-                    let mut pool = instance_buffer_pool.lock();
-                    pool.record_frame(frame_bytes);
-                    pool.release(instance_buffer);
+                    instance_buffer_pool.lock().record_frame(frame_bytes);
+                    // Returns the buffer to the pool unless the renderer still keeps it.
+                    drop(instance_buffer);
                 }
             },
         );
@@ -626,6 +644,66 @@ impl MetalRenderer {
         }
 
         Ok(command_buffer)
+    }
+
+    /// Returns the instances to draw `scene` from, the buffer that holds them, and how many
+    /// bytes of it they use. A scene with the contents id of the last frame's is drawn from the
+    /// instances written for it then; any other scene's instances are written to a buffer from
+    /// the pool.
+    ///
+    /// Everything the instances hold comes from the scene's primitive lists, which a contents
+    /// id pins: the viewport size, the depth scale, atlas textures and surface textures are
+    /// bound while encoding, so drawing the same scene into a resized drawable, after the
+    /// atlas replaced a texture, or with new surface frames reuses them unchanged.
+    fn instances_for(
+        &mut self,
+        scene: &Scene,
+    ) -> Result<(InstanceBindings, Arc<PooledBuffer>, usize)> {
+        let contents_id = scene.contents_id();
+        if let Some(retained) = &self.retained_instances
+            && contents_id == Some(retained.contents_id)
+        {
+            return Ok((
+                retained.bindings.clone(),
+                retained.buffer.clone(),
+                retained.frame_bytes,
+            ));
+        }
+        // Let go of the last scene's buffer first, so the pool can hand it to this one if no
+        // frame still reads it.
+        self.retained_instances = None;
+
+        let mut writer = InstanceBufferWriter::new(
+            &self.device,
+            &self.instance_buffer_pool,
+            self.is_unified_memory,
+        )?;
+        let bindings = write_instances(scene, &mut writer).with_context(|| {
+            format!(
+                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                scene.paths.len(),
+                scene.shadows.len(),
+                scene.quads.len(),
+                scene.underlines.len(),
+                scene.monochrome_sprites.len(),
+                scene.polychrome_sprites.len(),
+                scene.surfaces.len(),
+            )
+        })?;
+        let (buffer, frame_bytes) = writer.finish();
+        let buffer = Arc::new(PooledBuffer {
+            buffer: Some(buffer),
+            pool: self.instance_buffer_pool.clone(),
+        });
+        if let Some(contents_id) = contents_id {
+            self.retained_instances = Some(RetainedInstances {
+                contents_id,
+                bindings: bindings.clone(),
+                buffer: buffer.clone(),
+                frame_bytes,
+            });
+        }
+        Ok((bindings, buffer, frame_bytes))
     }
 
     /// Renders the scene to a texture and returns the pixel data as an RGBA image.
@@ -1478,6 +1556,7 @@ struct InstanceBinding {
     offset: usize,
 }
 
+#[derive(Clone)]
 struct InstanceBindings {
     quads: InstanceBinding,
     path_tiles: InstanceBinding,
@@ -1942,6 +2021,164 @@ mod tests {
         assert!(grown_size >= 2 * MIN_INSTANCE_BUFFER_SIZE);
         assert_eq!(renderer.render_scene_to_image(&scene, size)?, grown);
         assert_eq!(pool.lock().buffer_size(), grown_size);
+        Ok(())
+    }
+
+    /// A scene of quads, a shadow, an underline and a vector path, whose colors depend on
+    /// `seed`, as a window would finish it.
+    fn identified_scene(seed: f32, identify: bool) -> Result<Scene> {
+        let bounds = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(4.0),
+            bounds: bounds(6., 6., 30., 20.),
+            corner_radii: gpui::Corners::all(ScaledPixels(4.0)),
+            content_mask: ContentMask {
+                bounds: bounds(0., 0., 64., 48.),
+            },
+            color: gpui::hsla(seed, 0.5, 0.2, 0.6),
+            shape_bounds: bounds(6., 6., 30., 20.),
+            shape_corner_radii: gpui::Corners::all(ScaledPixels(4.0)),
+            inset: false.into(),
+            pad: 0,
+        });
+        for index in 0..12 {
+            let quad_bounds = bounds((index % 4) as f32 * 16., (index / 4) as f32 * 16., 14., 14.);
+            scene.insert_primitive(gpui::Quad {
+                bounds: quad_bounds,
+                content_mask: ContentMask {
+                    bounds: quad_bounds,
+                },
+                background: gpui::hsla((seed + index as f32 / 12.) % 1., 0.8, 0.5, 0.8).into(),
+                corner_radii: gpui::Corners::all(ScaledPixels(3.0)),
+                ..Default::default()
+            });
+        }
+        scene.insert_primitive(gpui::Underline {
+            order: 0,
+            pad: 0,
+            bounds: bounds(2., 40., 60., 2.),
+            content_mask: ContentMask {
+                bounds: bounds(0., 0., 64., 48.),
+            },
+            color: gpui::hsla(seed, 1., 0.3, 1.),
+            thickness: ScaledPixels(2.0),
+            wavy: false.into(),
+        });
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(8.), gpui::px(4.)));
+        builder.line_to(gpui::point(gpui::px(56.), gpui::px(12.)));
+        builder.line_to(gpui::point(gpui::px(20.), gpui::px(44.)));
+        builder.close();
+        scene.insert_primitive(PaintedPath::new(
+            builder.build()?,
+            1.,
+            ContentMask {
+                bounds: gpui::Bounds {
+                    origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size: gpui::size(gpui::px(64.), gpui::px(48.)),
+                },
+            },
+            gpui::hsla((seed + 0.5) % 1., 0.7, 0.4, 0.7).into(),
+        ));
+        scene.finish();
+        if identify {
+            scene.assign_contents_id_for_test();
+        }
+        Ok(scene)
+    }
+
+    fn retained_buffer(renderer: &MetalRenderer) -> Option<*const ProtocolObject<dyn MTLBuffer>> {
+        let retained = renderer.retained_instances.as_ref()?;
+        let buffer = retained.buffer.buffer.as_ref()?;
+        Some(Retained::as_ptr(&buffer.metal_buffer))
+    }
+
+    #[test]
+    fn scenes_drawn_again_reuse_their_instances_and_draw_the_same_pixels() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut fresh = MetalRenderer::new_headless(Default::default())?;
+        let small = size(DevicePixels(64), DevicePixels(48));
+        let large = size(DevicePixels(80), DevicePixels(64));
+
+        let first = identified_scene(0.1, true)?;
+        let drawn = renderer.render_scene_to_image(&first, small)?;
+        let kept = retained_buffer(&renderer).expect("an identified scene's instances are kept");
+        assert_eq!(
+            drawn,
+            fresh.render_scene_to_image(&identified_scene(0.1, false)?, small)?
+        );
+
+        // The same scene again, also into a larger target, draws from the same instances.
+        assert_eq!(renderer.render_scene_to_image(&first, small)?, drawn);
+        assert_eq!(retained_buffer(&renderer), Some(kept));
+        assert_eq!(
+            renderer.render_scene_to_image(&first, large)?,
+            fresh.render_scene_to_image(&identified_scene(0.1, false)?, large)?
+        );
+        assert_eq!(retained_buffer(&renderer), Some(kept));
+
+        // Another scene is written again and drawn as it is, and so is the first one after it.
+        let second = identified_scene(0.6, true)?;
+        let second_drawn = renderer.render_scene_to_image(&second, small)?;
+        assert_ne!(second_drawn, drawn);
+        assert_eq!(
+            second_drawn,
+            fresh.render_scene_to_image(&identified_scene(0.6, false)?, small)?
+        );
+        assert_eq!(renderer.render_scene_to_image(&first, small)?, drawn);
+
+        // A scene without an id is written every time and lets the kept instances go.
+        let anonymous = identified_scene(0.1, false)?;
+        assert_eq!(renderer.render_scene_to_image(&anonymous, small)?, drawn);
+        assert!(renderer.retained_instances.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn instance_buffers_still_referred_to_are_not_written() -> Result<()> {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool.clone())?;
+        let mut other = MetalRenderer::new_headless(pool.clone())?;
+        let size = size(DevicePixels(64), DevicePixels(48));
+
+        renderer.render_scene_to_image(&identified_scene(0.1, true)?, size)?;
+        let kept = retained_buffer(&renderer).expect("an identified scene's instances are kept");
+        // Stands in for a frame still reading the buffer on the GPU.
+        let in_flight = renderer
+            .retained_instances
+            .as_ref()
+            .map(|retained| retained.buffer.clone());
+
+        // Neither a window sharing the pool nor the next scene of the same window may write
+        // into a buffer that is kept for reuse or read by a frame.
+        other.render_scene_to_image(&identified_scene(0.3, true)?, size)?;
+        assert_ne!(retained_buffer(&other), Some(kept));
+        renderer.render_scene_to_image(&identified_scene(0.6, true)?, size)?;
+        let next = retained_buffer(&renderer).expect("an identified scene's instances are kept");
+        assert_ne!(next, kept);
+        assert_ne!(retained_buffer(&other), Some(next));
+
+        // Once nothing refers to it, the buffer goes back to the pool for the next writer.
+        drop(in_flight);
+        let pooled = |pool: &Mutex<InstanceBufferPool>, buffer| {
+            pool.lock()
+                .buffers
+                .iter()
+                .any(|pooled| ptr::eq(Retained::as_ptr(&pooled.metal_buffer), buffer))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !pooled(&pool, kept) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a buffer nothing refers to should return to the pool"
+            );
+            std::thread::yield_now();
+        }
         Ok(())
     }
 

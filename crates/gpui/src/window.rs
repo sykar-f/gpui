@@ -1547,6 +1547,7 @@ impl Frame {
         }
 
         self.scene.finish();
+        self.scene.assign_contents_id();
     }
 }
 
@@ -13812,5 +13813,76 @@ mod mouse_listener_tests {
             cx.simulate_click(point(px(25.), px(5.)), Modifiers::none());
             assert_eq!(*clicks.borrow(), 1, "inside the mask, frame {frame}");
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_contents_tests {
+    use crate::{
+        Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext,
+        TimedTransformation, Transformation, Window, div, px, radians, red, svg,
+    };
+    use std::time::Duration;
+
+    const SQUARE_SVG: &[u8] =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="16"/></svg>"#;
+
+    struct Spinner {
+        spinning: bool,
+    }
+
+    impl Render for Spinner {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let icon = svg().data(SQUARE_SVG).size(px(16.)).text_color(red());
+            div().size(px(64.)).bg(red()).child(if self.spinning {
+                icon.with_timed_transformation(TimedTransformation::rotation(
+                    Duration::from_secs(1),
+                    Transformation::rotate(radians(0.)),
+                ))
+            } else {
+                icon
+            })
+        }
+    }
+
+    /// A renderer may reuse what it uploaded for a scene whose contents id it has seen, so
+    /// the id must change with every change to what the window presents, and only then.
+    #[gpui::test]
+    fn test_scene_contents_id_changes_with_what_the_window_presents(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Spinner { spinning: false });
+        cx.run_until_parked();
+        let contents_id = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.rendered_frame.scene.contents_id())
+        };
+        let drawn = contents_id(cx).expect("a drawn scene has a contents id");
+
+        // Presenting the scene again without drawing keeps its id.
+        cx.update(|window, cx| {
+            window.advance_scene_animations(cx);
+            window.present();
+        });
+        assert_eq!(contents_id(cx), Some(drawn));
+
+        // Drawing again gives the scene a new one, even if it paints the same thing.
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let redrawn = contents_id(cx).expect("a drawn scene has a contents id");
+        assert_ne!(redrawn, drawn);
+
+        // Moving an animated sprite before a present changes the scene, and its id.
+        view.update(cx, |view, cx| {
+            view.spinning = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let animated = contents_id(cx).expect("a drawn scene has a contents id");
+        assert_ne!(animated, redrawn);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.update(|window, cx| {
+            window.advance_scene_animations(cx);
+            window.present();
+        });
+        let advanced = contents_id(cx).expect("an advanced scene keeps a contents id");
+        assert_ne!(advanced, animated);
     }
 }
