@@ -31,6 +31,38 @@ pub struct PlatformScheduler {
     foreground_runnables: crate::profiler::journal::ForegroundRunnableCounter,
 }
 
+/// Wraps a [`Timer`] from [`PlatformScheduler`] in a [`Task`], for
+/// [`crate::BackgroundExecutor::timer`].
+///
+/// Spawning the timer on the background executor would dispatch the wrapping task
+/// twice, once to poll it first and once more when the timer fires, only to complete
+/// and wake whoever awaits it. Polling the timer is all the wrapper does, so it runs
+/// wherever it is scheduled instead: first in this call, which registers its waker,
+/// then on the thread that fires or drops the timer, which completes it. The awaiting
+/// task is woken from there as it was from the background thread.
+///
+/// The timer's own runnable stays separate from the returned task: a dispatcher that
+/// drops pending runnables without running them, as `ThreadedDispatcher` does when its
+/// timers are canceled, drops the timer's sender, which completes the timer, so the
+/// awaiting task resumes instead of finding its task canceled.
+#[track_caller]
+pub(crate) fn timer_task(timer: Timer) -> Task<()> {
+    let location = std::panic::Location::caller();
+    let (runnable, task) = async_task::Builder::new()
+        .metadata(RunnableMeta {
+            location,
+            spawned: gpui_scheduler::SpawnTime(Instant::now()),
+        })
+        .spawn(
+            |_| timer,
+            |runnable: Runnable<RunnableMeta>| {
+                runnable.run();
+            },
+        );
+    runnable.schedule();
+    Task::from_async_task(task)
+}
+
 impl PlatformScheduler {
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         Self {

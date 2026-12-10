@@ -201,7 +201,13 @@ impl BackgroundExecutor {
         if duration.is_zero() {
             return Task::ready(());
         }
-        self.spawn(self.inner.scheduler().timer(duration))
+        // The test scheduler fires its timers when its clock is advanced, and
+        // `run_until_parked` sees the task waiting on one.
+        #[cfg(any(test, feature = "test-support"))]
+        if self.dispatcher.as_test().is_some() {
+            return self.spawn(self.inner.scheduler().timer(duration));
+        }
+        crate::platform_scheduler::timer_task(self.inner.scheduler().timer(duration))
     }
 
     /// In tests, run an arbitrary number of tasks (determined by the SEED environment variable)
