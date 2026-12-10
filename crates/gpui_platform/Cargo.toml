@@ -35,6 +35,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "glyph_raster"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "image_decode"
 harness = false
 required-features = ["bench-support"]
