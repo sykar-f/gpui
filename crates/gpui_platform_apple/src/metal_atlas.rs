@@ -476,12 +476,13 @@ impl MetalAtlasTexture {
         // copies are synchronous. Only the CPU writes atlas textures, so the old texture's CPU
         // contents are current even with managed storage.
         unsafe {
-            self.metal_texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                NonNull::from(pixels.as_mut_slice()).cast(),
-                bytes_per_row,
-                region,
-                0,
-            );
+            self.metal_texture
+                .getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    NonNull::from(pixels.as_mut_slice()).cast(),
+                    bytes_per_row,
+                    region,
+                    0,
+                );
             metal_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region,
                 0,
@@ -1076,7 +1077,10 @@ mod tests {
         let texture = state.backend.texture(texture_id).expect("texture");
         let width = texture.metal_texture.width();
         let height = texture.metal_texture.height();
-        assert!(width > MIN_PACKED_TEXTURE_EXTENT as usize || height > MIN_PACKED_TEXTURE_EXTENT as usize);
+        assert!(
+            width > MIN_PACKED_TEXTURE_EXTENT as usize
+                || height > MIN_PACKED_TEXTURE_EXTENT as usize
+        );
         assert!(width <= DEFAULT_ATLAS_SIZE.width.0 as usize);
         assert!(height <= DEFAULT_ATLAS_SIZE.height.0 as usize);
         assert_eq!(texture.byte_size, state.texture_bytes(texture_id));

@@ -13770,9 +13770,7 @@ mod mouse_listener_tests {
                     .w(px(100.))
                     .h(px(10.))
                     .flex_shrink_0()
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                        *clicks.borrow_mut() += 1
-                    }),
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| *clicks.borrow_mut() += 1),
             )
         }
     }

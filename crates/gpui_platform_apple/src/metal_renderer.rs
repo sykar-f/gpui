@@ -1652,11 +1652,7 @@ impl InstanceBufferWriter {
             }
         }
 
-        let frame_bytes = filled
-            .iter()
-            .map(|(_, written)| written)
-            .sum::<usize>()
-            + offset;
+        let frame_bytes = filled.iter().map(|(_, written)| written).sum::<usize>() + offset;
         // Metal retains encoded resources until the command buffer completes.
         // Only the final, largest buffer is worth keeping in the pool.
         drop(filled);

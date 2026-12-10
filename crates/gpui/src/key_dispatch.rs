@@ -2265,9 +2265,9 @@ mod tests {
 mod sparse_tree_tests {
     use crate::{
         App, AppContext as _, Bounds, Context, Element, Entity, FocusHandle, GlobalElementId,
-        InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding, KeyContext,
-        LayoutId, ParentElement as _, Pixels, Render, Style, StyleRefinement, Styled as _,
-        TestAppContext, VisualTestContext, Window, deferred, div, px,
+        InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding, KeyContext, LayoutId,
+        ParentElement as _, Pixels, Render, Style, StyleRefinement, Styled as _, TestAppContext,
+        VisualTestContext, Window, deferred, div, px,
     };
     use std::{
         any::Any,
@@ -2329,9 +2329,7 @@ mod sparse_tree_tests {
                                 div()
                                     .key_context("Popover")
                                     .track_focus(&self.popover_focus)
-                                    .on_action(move |action: &PopoverAction, _, _| {
-                                        popover(action)
-                                    })
+                                    .on_action(move |action: &PopoverAction, _, _| popover(action))
                                     .size(px(20.)),
                             ),
                         )),

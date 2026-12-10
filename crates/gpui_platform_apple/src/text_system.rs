@@ -791,7 +791,9 @@ impl AppleTextSystemState {
                 continue;
             }
             let mut end = ix + 1;
-            while end < pieces.len() && !pieces[end].cached && pieces[end].run_ix == pieces[ix].run_ix
+            while end < pieces.len()
+                && !pieces[end].cached
+                && pieces[end].run_ix == pieces[ix].run_ix
             {
                 end += 1;
             }
@@ -1204,7 +1206,8 @@ impl AppleTextSystemState {
                 .zip(advances.iter())
             {
                 // ASCII text has equal UTF-16 and UTF-8 indices.
-                let Some(ix) = (shaped_start + index as usize).checked_sub(usize::from(after_space))
+                let Some(ix) =
+                    (shaped_start + index as usize).checked_sub(usize::from(after_space))
                 else {
                     return;
                 };
@@ -2400,7 +2403,10 @@ mod tests {
     fn prose_font_ids(fonts: &AppleTextSystem) -> Vec<(&'static str, FontId)> {
         let mut ids = vec![
             ("Lilex", fonts.font_id(&font("Lilex")).unwrap()),
-            ("IBM Plex Sans", fonts.font_id(&font("IBM Plex Sans")).unwrap()),
+            (
+                "IBM Plex Sans",
+                fonts.font_id(&font("IBM Plex Sans")).unwrap(),
+            ),
             ("IBM Plex Sans Italic", {
                 let mut italic = font("IBM Plex Sans");
                 italic.style = gpui::FontStyle::Italic;
@@ -2421,13 +2427,81 @@ mod tests {
     /// sometimes at the start or the end.
     fn prose_line(rng: &mut XorShift, words: usize) -> String {
         const WORDS: &[&str] = &[
-            "the", "of", "and", "to", "in", "is", "that", "it", "for", "on", "with", "as",
-            "office", "affinity", "flow", "waffle", "AVATAR", "To", "Today", "Yes", "You",
-            "Very", "Water", "With", "LTV", "Pay", "Fly", "Just", "A", "T", "Y", "V", "W", "a",
-            "(see", "below),", "e.g.", "i.e.,", "\"quoted\"", "'single'", "it's", "don't",
-            "1,234.5", "42%", "$10", "#3", "x+y=z", "->", "=>", "<=", "!=", "::", "--", "...",
-            "foo_bar()", "`code`", "[link](url)", "*em*", "~tilde~", "@user", "C++", "{x}",
-            "a/b", "|pipe|", "^", "?", "!", ";", ":", "www", "fi", "ffl", "Th", "st", "ct",
+            "the",
+            "of",
+            "and",
+            "to",
+            "in",
+            "is",
+            "that",
+            "it",
+            "for",
+            "on",
+            "with",
+            "as",
+            "office",
+            "affinity",
+            "flow",
+            "waffle",
+            "AVATAR",
+            "To",
+            "Today",
+            "Yes",
+            "You",
+            "Very",
+            "Water",
+            "With",
+            "LTV",
+            "Pay",
+            "Fly",
+            "Just",
+            "A",
+            "T",
+            "Y",
+            "V",
+            "W",
+            "a",
+            "(see",
+            "below),",
+            "e.g.",
+            "i.e.,",
+            "\"quoted\"",
+            "'single'",
+            "it's",
+            "don't",
+            "1,234.5",
+            "42%",
+            "$10",
+            "#3",
+            "x+y=z",
+            "->",
+            "=>",
+            "<=",
+            "!=",
+            "::",
+            "--",
+            "...",
+            "foo_bar()",
+            "`code`",
+            "[link](url)",
+            "*em*",
+            "~tilde~",
+            "@user",
+            "C++",
+            "{x}",
+            "a/b",
+            "|pipe|",
+            "^",
+            "?",
+            "!",
+            ";",
+            ":",
+            "www",
+            "fi",
+            "ffl",
+            "Th",
+            "st",
+            "ct",
         ];
         let mut line = String::new();
         if rng.below(8) == 0 {
@@ -2480,8 +2554,13 @@ mod tests {
                     assert_eq!(cuts & bit(byte), 0, "{name} {size}: refuses {refused:?}");
                 }
                 match name {
-                    "Lilex" | "IBM Plex Sans" | "IBM Plex Sans Italic" | "Menlo" | ".SystemUIFont"
-                    | "Helvetica Neue" | "Georgia" => {
+                    "Lilex"
+                    | "IBM Plex Sans"
+                    | "IBM Plex Sans Italic"
+                    | "Menlo"
+                    | ".SystemUIFont"
+                    | "Helvetica Neue"
+                    | "Georgia" => {
                         assert_eq!(cuts, ALL_SPACE_CUTS, "{name} {size}: refuses {refused:?}")
                     }
                     // Kerned capitals take only their neighbors in the probe along.
@@ -2497,7 +2576,9 @@ mod tests {
         state.space_cuts(ids[0].1, px(11.));
         assert_eq!(state.space_cuts.len(), probed);
         for step in probed..MAX_SIZED_FONTS {
-            state.space_cuts.insert((FontId(usize::MAX), step as u32), 0);
+            state
+                .space_cuts
+                .insert((FontId(usize::MAX), step as u32), 0);
         }
         state.space_cuts(ids[0].1, px(10.5));
         assert_eq!(state.space_cuts.len(), 1);
@@ -2520,9 +2601,7 @@ mod tests {
                     tested_cuts += positions.len();
                     let composed =
                         compose_pieces(&mut state, &text, font_id, px(size), &positions, true);
-                    let whole = state
-                        .probe_glyphs(&text, font_id, px(size), false)
-                        .unwrap();
+                    let whole = state.probe_glyphs(&text, font_id, px(size), false).unwrap();
                     assert_eq!(
                         composed.as_slice(),
                         whole.as_slice(),
@@ -2578,7 +2657,12 @@ mod tests {
         let mut start = 0;
         for &end in cuts.iter().chain([&text.len()]) {
             let piece = state
-                .probe_glyphs(&text[start..end], font_id, font_size, after_space && start > 0)
+                .probe_glyphs(
+                    &text[start..end],
+                    font_id,
+                    font_size,
+                    after_space && start > 0,
+                )
                 .unwrap();
             glyphs.extend(piece.into_iter().map(|glyph| super::ProbeGlyph {
                 index: glyph.index + start,
@@ -2667,12 +2751,52 @@ mod tests {
     fn test_layout_line_shapes_only_the_tail_of_streamed_prose() {
         let fonts = fonts_with_bundled();
         let words = [
-            "the", "layout", "cache", "keeps", "each", "word", "it", "has", "shaped,", "so",
-            "a", "paragraph", "that", "grows", "at", "its", "end", "shapes", "only", "what",
-            "is", "new.", "Today", "You", "Are", "To", "(see", "below)", "\"quoted\"", "1,234",
-            "AVATAR", "Yes,", "office", "affinity", "e.g.", "x+y=z", "->", "Water",
+            "the",
+            "layout",
+            "cache",
+            "keeps",
+            "each",
+            "word",
+            "it",
+            "has",
+            "shaped,",
+            "so",
+            "a",
+            "paragraph",
+            "that",
+            "grows",
+            "at",
+            "its",
+            "end",
+            "shapes",
+            "only",
+            "what",
+            "is",
+            "new.",
+            "Today",
+            "You",
+            "Are",
+            "To",
+            "(see",
+            "below)",
+            "\"quoted\"",
+            "1,234",
+            "AVATAR",
+            "Yes,",
+            "office",
+            "affinity",
+            "e.g.",
+            "x+y=z",
+            "->",
+            "Water",
         ];
-        for name in ["IBM Plex Sans", "Helvetica", "Times", ".SystemUIFont", "Lilex"] {
+        for name in [
+            "IBM Plex Sans",
+            "Helvetica",
+            "Times",
+            ".SystemUIFont",
+            "Lilex",
+        ] {
             let font_id = fonts.font_id(&font(name)).unwrap();
             let mut state = fonts.0.write();
             let mut text = String::from("Streaming");
@@ -2693,7 +2817,11 @@ mod tests {
                 }
             }
             assert!(text.len() > 4 * MAX_RUN_LAYOUT_LINE_LEN);
-            assert!(state.stats.composed_cut_lines >= 390, "{name}: {:?}", state.stats);
+            assert!(
+                state.stats.composed_cut_lines >= 390,
+                "{name}: {:?}",
+                state.stats
+            );
             assert_eq!(state.stats.width_fallbacks, 0, "{name}: {:?}", state.stats);
             state.stats = Default::default();
         }
@@ -2760,8 +2888,10 @@ mod tests {
         let line = state.line_alone(text, run.font_id, font_size, false);
         let (mut sum, mut magnitude, mut count) = (0.0f64, 0.0f64, 0);
         for glyph_run in line.glyph_runs().iter() {
-            let mut advances =
-                vec![core_graphics::geometry::CGSize::new(0., 0.); glyph_run.glyph_count() as usize];
+            let mut advances = vec![
+                core_graphics::geometry::CGSize::new(0., 0.);
+                glyph_run.glyph_count() as usize
+            ];
             // SAFETY: `advances` has room for every glyph of the run.
             unsafe {
                 super::CTRunGetAdvances(
