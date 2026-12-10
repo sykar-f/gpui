@@ -3863,7 +3863,11 @@ impl Window {
     }
 
     pub(crate) fn appearance_changed(&mut self, cx: &mut App) {
-        self.appearance = self.platform_window.appearance();
+        let appearance = self.platform_window.appearance();
+        // Cached views may have read the appearance while drawing.
+        if mem::replace(&mut self.appearance, appearance) != appearance {
+            self.refresh();
+        }
 
         self.appearance_observers
             .clone()

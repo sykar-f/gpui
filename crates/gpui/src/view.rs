@@ -1181,4 +1181,53 @@ mod tests {
             );
         }
     }
+
+    /// Opens a window whose root caches a `Reader`, and returns how often it rendered.
+    fn open_reader_window(cx: &mut TestAppContext) -> (AnyWindowHandle, Rc<Cell<usize>>) {
+        let model = cx.new(|_| Model { color: 0xff0000 });
+        let renders = Rc::new(Cell::new(0));
+        let reader = cx.new(|_| Reader {
+            model,
+            renders: renders.clone(),
+        });
+        let window = open_window(reader.into(), false, cx);
+        (window.into(), renders)
+    }
+
+    /// Cached views are drawn again when the text rendering mode changes, which changes
+    /// how the glyphs they painted are rasterized.
+    #[gpui::test]
+    fn cached_views_are_drawn_again_when_the_text_rendering_mode_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, renders) = open_reader_window(cx);
+        draw(window, cx);
+        let drawn = renders.get();
+
+        cx.update(|cx| cx.set_text_rendering_mode(crate::TextRenderingMode::Grayscale));
+        draw(window, cx);
+        assert_eq!(renders.get(), drawn + 1);
+
+        // Setting the same mode again changes nothing.
+        cx.update(|cx| cx.set_text_rendering_mode(crate::TextRenderingMode::Grayscale));
+        draw(window, cx);
+        assert_eq!(renders.get(), drawn + 1);
+    }
+
+    /// Cached views are drawn again when the window's appearance changes, since they
+    /// may read it while drawing.
+    #[gpui::test]
+    fn cached_views_are_drawn_again_when_the_window_appearance_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, renders) = open_reader_window(cx);
+        draw(window, cx);
+        let drawn = renders.get();
+
+        let test_window = cx.test_window(window);
+        cx.update(|_| test_window.simulate_appearance_change(crate::WindowAppearance::Dark));
+        cx.run_until_parked();
+        draw(window, cx);
+        assert!(renders.get() > drawn);
+    }
 }
