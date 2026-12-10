@@ -383,15 +383,22 @@ impl LineLayout {
             glyphs,
             ..
         } = scratch;
-        self.wrap_break_indices(text, glyph_starts, break_indices);
+        self.wrap_break_indices(
+            text,
+            LineWrapper::break_indices(text),
+            glyph_starts,
+            break_indices,
+        );
         self.wrap_boundaries(text, wrap_width, max_lines, break_indices, glyphs)
     }
 
-    /// The line break opportunities in `text` at which this layout can be wrapped. They
-    /// depend only on the text and on where its glyphs start, not on the wrap width.
+    /// The line break opportunities in `text` at which this layout can be wrapped, out of all
+    /// those in the text, `text_breaks`. They depend only on the text and on where its glyphs
+    /// start, not on the wrap width.
     fn wrap_break_indices(
         &self,
         text: &str,
+        text_breaks: impl Iterator<Item = usize>,
         glyph_starts: &mut Vec<u64>,
         break_indices: &mut Vec<usize>,
     ) {
@@ -410,7 +417,7 @@ impl LineLayout {
             }
         }
         break_indices.clear();
-        break_indices.extend(LineWrapper::break_indices(text).filter(|&index| {
+        break_indices.extend(text_breaks.filter(|&index| {
             glyph_starts
                 .get(index / 64)
                 .is_some_and(|word| word & (1 << (index % 64)) != 0)
@@ -740,7 +747,7 @@ impl CachedLine {
     /// an allocation, once it is wrapped again at another width.
     fn wrap(
         &mut self,
-        text: &str,
+        text: &SharedString,
         wrap_width: Pixels,
         max_lines: Option<usize>,
         scratch: &mut WrapScratch,
@@ -750,11 +757,26 @@ impl CachedLine {
             break_indices,
             break_indices_line,
             glyphs,
+            text_breaks,
         } = scratch;
         let in_scratch = std::ptr::eq(break_indices_line.as_ptr(), Arc::as_ptr(&self.layout));
         if !in_scratch && self.wrap_break_indices.is_none() {
-            self.layout
-                .wrap_break_indices(text, glyph_starts, break_indices);
+            if text.len() >= MIN_GROWN_LINE_LEN {
+                let text_breaks = text_breaks.find(text);
+                self.layout.wrap_break_indices(
+                    text,
+                    text_breaks.iter().map(|&index| index as usize),
+                    glyph_starts,
+                    break_indices,
+                );
+            } else {
+                self.layout.wrap_break_indices(
+                    text,
+                    LineWrapper::break_indices(text),
+                    glyph_starts,
+                    break_indices,
+                );
+            }
             *break_indices_line = Arc::downgrade(&self.layout);
         }
         let break_indices = match &mut self.wrap_break_indices {
@@ -794,6 +816,152 @@ struct WrapScratch {
     /// The line's glyphs in paint order, keeping only the first of consecutive glyphs
     /// that share a source index.
     glyphs: Vec<WrapGlyph>,
+    /// The line break opportunities in the texts of the long lines wrapped last.
+    text_breaks: RecentTextBreaks,
+}
+
+/// Lines at least this long find the line break opportunities in their text from those in a
+/// text they extend, which was wrapped recently, rather than from the whole text: a streamed
+/// paragraph grows at its end every frame.
+const MIN_GROWN_LINE_LEN: usize = 256;
+
+/// How many texts' line break opportunities [`RecentTextBreaks`] keeps.
+const MAX_RECENT_TEXT_BREAKS: usize = 4;
+
+/// How many frames [`RecentTextBreaks`] keeps the break opportunities of a text no line was
+/// wrapped with.
+const MAX_TEXT_BREAKS_AGE: u8 = 2;
+
+/// The line break opportunities in the texts of the long lines wrapped last, every one
+/// [`LineWrapper::break_indices`] finds, so that the opportunities in a text that extends one
+/// of them are only looked for in what was added.
+#[derive(Default)]
+struct RecentTextBreaks {
+    texts: SmallVec<[TextBreaks; MAX_RECENT_TEXT_BREAKS]>,
+}
+
+struct TextBreaks {
+    text: SharedString,
+    breaks: Vec<u32>,
+    /// Frames since a line was wrapped with these.
+    age: u8,
+}
+
+impl RecentTextBreaks {
+    /// The line break opportunities in `text`, as [`LineWrapper::break_indices`] finds them.
+    fn find(&mut self, text: &SharedString) -> &[u32] {
+        let index = match self.texts.iter().position(|recent| recent.text == *text) {
+            Some(index) => index,
+            None => {
+                let breaks = match self.longest_prefix_of(text) {
+                    Some(prefix) => {
+                        let prefix = &self.texts[prefix];
+                        let mut breaks = Vec::with_capacity(prefix.breaks.len() + 16);
+                        let restart = restart_point(&prefix.text, &prefix.breaks);
+                        breaks.extend_from_slice(&prefix.breaks[..restart.breaks_before]);
+                        breaks.extend(
+                            LineWrapper::break_indices(&text[restart.index..])
+                                .map(|index| (restart.index + index) as u32),
+                        );
+                        breaks
+                    }
+                    None => LineWrapper::break_indices(text)
+                        .map(|index| index as u32)
+                        .collect(),
+                };
+                let text_breaks = TextBreaks {
+                    text: text.clone(),
+                    breaks,
+                    age: 0,
+                };
+                if self.texts.len() < MAX_RECENT_TEXT_BREAKS {
+                    self.texts.push(text_breaks);
+                    self.texts.len() - 1
+                } else {
+                    // The text that went longest without being wrapped makes room.
+                    let oldest = (0..self.texts.len())
+                        .max_by_key(|&index| self.texts[index].age)
+                        .unwrap_or(0);
+                    self.texts[oldest] = text_breaks;
+                    oldest
+                }
+            }
+        };
+        let text_breaks = &mut self.texts[index];
+        text_breaks.age = 0;
+        &text_breaks.breaks
+    }
+
+    /// The longest of the texts that `text` extends.
+    fn longest_prefix_of(&self, text: &str) -> Option<usize> {
+        // Texts longer than a `u32` can index aren't kept.
+        if u32::try_from(text.len()).is_err() {
+            return None;
+        }
+        (0..self.texts.len())
+            .filter(|&index| {
+                let prefix = &self.texts[index].text;
+                prefix.len() < text.len() && text.as_bytes().starts_with(prefix.as_bytes())
+            })
+            .max_by_key(|&index| self.texts[index].text.len())
+    }
+
+    /// Forgets the texts that no line was wrapped with in the last frames.
+    fn finish_frame(&mut self) {
+        self.texts.retain(|text_breaks| {
+            text_breaks.age += 1;
+            text_breaks.age <= MAX_TEXT_BREAKS_AGE
+        });
+    }
+}
+
+/// Where the line breaker can be run again on a text that extends `text`, whose line break
+/// opportunities are `breaks`, to find the same opportunities in the rest of the longer text
+/// as running it on the whole of it.
+struct RestartPoint {
+    /// A byte offset in `text`, and an opportunity in either text.
+    index: usize,
+    /// How many of `breaks` come before `index`, the same in either text.
+    breaks_before: usize,
+}
+
+/// The last line break opportunity in `text` that has a space (U+0020) before it and an ASCII
+/// letter or digit after it, or the start of the text.
+///
+/// The Unicode line breaking rules (UAX #14) give an opportunity between a space (class SP)
+/// and a letter or digit (AL or NU) the same meaning as the start of a text:
+/// - Whether there are opportunities up to such an opportunity `b` doesn't depend on what
+///   comes after the character at `b`, so what is appended can't change them. Rules look
+///   ahead of an opportunity through spaces (LB7), combining marks (LB9), and numbers
+///   (LB25), never past a letter or digit that follows a space, and the decision at `b`
+///   itself only reads that letter or digit (LB18, LB23, LB24, LB30).
+/// - Every rule that looks back from a later opportunity through a space lists the start of
+///   the text with the space (LB8, LB14, LB15a, LB20a), or stops at the character the space
+///   is before (LB14-LB17 only decide that opportunity). The others look back through
+///   characters that can't be a space followed by a letter or digit: combining marks (LB9),
+///   numbers (LB25), regional indicators (LB30a), aksaras (LB28a), Hebrew letters (LB21a).
+///
+/// So the opportunities after `b` are those the line breaker finds in the text from `b` on.
+/// `test_text_breaks_restart_like_a_whole_text` checks it on random texts.
+fn restart_point(text: &str, breaks: &[u32]) -> RestartPoint {
+    let bytes = text.as_bytes();
+    for (breaks_before, &index) in breaks.iter().enumerate().rev() {
+        let index = index as usize;
+        if index > 0
+            && index < bytes.len()
+            && bytes[index - 1] == b' '
+            && bytes[index].is_ascii_alphanumeric()
+        {
+            return RestartPoint {
+                index,
+                breaks_before,
+            };
+        }
+    }
+    RestartPoint {
+        index: 0,
+        breaks_before: 0,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -908,6 +1076,7 @@ impl LineLayoutCache {
         );
         keep_held_layouts(&mut previous_frame.lines, &mut current_frame.lines);
         current_frame.used_lines.clear();
+        self.wrap_scratch.borrow_mut().text_breaks.finish_frame();
         current_frame.used_wrapped_lines.clear();
     }
 
@@ -1616,6 +1785,150 @@ mod tests {
         }
     }
 
+    /// Pieces of text that the line breaking rules treat differently, for random texts.
+    const LINE_BREAK_PIECES: &[&str] = &[
+        "a",
+        "b",
+        "word",
+        "Type",
+        "x1",
+        "1",
+        "2.5",
+        "1,000",
+        "42%",
+        "$",
+        "€",
+        "+",
+        "#",
+        " ",
+        " ",
+        " ",
+        "  ",
+        "-",
+        "\u{2010}",
+        "\u{2014}",
+        ",",
+        ".",
+        ":",
+        ";",
+        "!",
+        "?",
+        "…",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        "\"",
+        "'",
+        "«",
+        "»",
+        "\u{201c}",
+        "\u{201d}",
+        "/",
+        "\\",
+        "\t",
+        "\n",
+        "\r\n",
+        "é",
+        "e\u{301}",
+        "\u{301}",
+        "\u{200b}",
+        "\u{200d}",
+        "\u{2060}",
+        "\u{a0}",
+        "\u{3000}",
+        "你",
+        "好",
+        "。",
+        "、",
+        "「",
+        "」",
+        "한국어",
+        "ภาษาไทย",
+        "नमस्ते",
+        "אבג",
+        "א-ב",
+        " דהו",
+        "مرحبا",
+        "🙂",
+        "👍🏽",
+        "👨‍👩‍👧",
+        "🇫🇷",
+        "🇩🇪",
+        "\u{1f1e6}",
+    ];
+
+    fn random_line_break_text(rng: &mut impl rand::Rng, pieces: usize) -> String {
+        let mut text = String::new();
+        for _ in 0..pieces {
+            text.push_str(LINE_BREAK_PIECES[rng.random_range(0..LINE_BREAK_PIECES.len())]);
+        }
+        text
+    }
+
+    #[test]
+    fn test_text_breaks_restart_like_a_whole_text() {
+        use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+
+        let whole = |text: &str| -> Vec<u32> {
+            LineWrapper::break_indices(text)
+                .map(|index| index as u32)
+                .collect()
+        };
+        let mut rng = StdRng::seed_from_u64(0x11b5);
+        let mut restarted = 0;
+        for _ in 0..3000 {
+            // Prose that grows a piece at a time, and texts cut anywhere.
+            let mut recent = RecentTextBreaks::default();
+            let mut text = String::new();
+            for _ in 0..rng.random_range(1..12) {
+                let pieces = rng.random_range(1..4);
+                let piece = random_line_break_text(&mut rng, pieces);
+                if rng.random_bool(0.5) {
+                    text.push(' ');
+                }
+                text.push_str(&piece);
+                let shared = SharedString::from(text.clone());
+                let restart = recent
+                    .longest_prefix_of(&text)
+                    .map(|prefix| {
+                        let prefix = &recent.texts[prefix];
+                        restart_point(&prefix.text, &prefix.breaks).index
+                    })
+                    .unwrap_or(0);
+                if restart > 0 {
+                    restarted += 1;
+                }
+                assert_eq!(
+                    recent.find(&shared),
+                    whole(&text),
+                    "{text:?} from {restart}"
+                );
+            }
+
+            let pieces = rng.random_range(0..40);
+            let text = random_line_break_text(&mut rng, pieces);
+            let cuts = text
+                .char_indices()
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            if cuts.is_empty() {
+                continue;
+            }
+            let cut = cuts[rng.random_range(0..cuts.len())];
+            let mut recent = RecentTextBreaks::default();
+            recent.find(&SharedString::from(text[..cut].to_string()));
+            assert_eq!(
+                recent.find(&SharedString::from(text.clone())),
+                whole(&text),
+                "{text:?} cut at {cut}"
+            );
+        }
+        assert!(restarted > 1000, "restarted {restarted} times");
+    }
+
     #[test]
     fn test_force_width_latin_unchanged() {
         let cell_width = px(8.);
@@ -1815,7 +2128,12 @@ mod tests {
         let mut expected = Vec::new();
         cache
             .layout_line(text, px(14.), &runs, None)
-            .wrap_break_indices(text, &mut scratch.glyph_starts, &mut expected);
+            .wrap_break_indices(
+                text,
+                LineWrapper::break_indices(text),
+                &mut scratch.glyph_starts,
+                &mut expected,
+            );
         assert!(expected.len() > 2);
         cache.layout_wrapped_line(text, px(14.), &runs, Some(px(60.)), None);
         assert_eq!(cached_breaks(), Some(expected));
