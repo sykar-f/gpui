@@ -1813,6 +1813,12 @@ enum InputModality {
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
+/// How many bytes of glyph and SVG tiles a window adds to its atlas before it removes them all
+/// and rasterizes again those it still paints. The atlas keeps glyph and SVG tiles for as long
+/// as the scale factor stays the same, so without a bound every size a font or icon was ever
+/// drawn at would stay for the life of the window.
+const MAX_GLYPH_ATLAS_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Clone, Copy)]
 struct CachedGlyph {
     raster_bounds: Bounds<DevicePixels>,
@@ -1863,13 +1869,23 @@ fn quantize_glyph_axis(scaled: f32, variants: u8) -> (f32, u8) {
 /// atlas was cleared or glyph tiles were removed.
 struct WindowGlyphCache {
     entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
+    /// Bytes of glyph and SVG tiles the window added to its atlas since it last removed them
+    /// all, which [`MAX_GLYPH_ATLAS_BYTES`] bounds.
+    inserted_tile_bytes: usize,
+    max_tile_bytes: usize,
 }
 
 impl WindowGlyphCache {
     fn new() -> Self {
         Self {
             entries: FxHashMap::default(),
+            inserted_tile_bytes: 0,
+            max_tile_bytes: MAX_GLYPH_ATLAS_BYTES,
         }
+    }
+
+    fn over_tile_budget(&self) -> bool {
+        self.inserted_tile_bytes > self.max_tile_bytes
     }
 
     fn clear(&mut self) {
@@ -1890,10 +1906,12 @@ impl WindowGlyphCache {
         let tile = if raster_bounds.is_zero() {
             None
         } else {
+            let inserted_tile_bytes = &mut self.inserted_tile_bytes;
             let tile = sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
                     let (size, bytes) =
                         text_system.rasterize_glyph_with_bounds(&params, raster_bounds)?;
+                    *inserted_tile_bytes += bytes.len();
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
                 .context("missing atlas tile for glyph")?;
@@ -4739,6 +4757,16 @@ impl Window {
                 self.glyph_cache.clear();
                 self.line_glyph_cache.clear();
                 self.last_atlas_scale_factor = scale_factor;
+            } else if self.glyph_cache.over_tile_budget() && self.refreshing {
+                // Every glyph and SVG goes, also those of other scale factors; this frame
+                // rasterizes again the ones it paints. It is a full refresh, so no cached view
+                // replays a sprite of a removed tile.
+                self.sprite_atlas
+                    .remove_where(&mut |key| matches!(key, AtlasKey::Glyph(_) | AtlasKey::Svg(_)));
+                self.sprite_atlas.take_glyphs_invalidated();
+                self.glyph_cache.clear();
+                self.glyph_cache.inserted_tile_bytes = 0;
+                self.line_glyph_cache.clear();
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
                 self.line_glyph_cache.clear();
@@ -4858,6 +4886,11 @@ impl Window {
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if self.focus != focus_before_listeners {
+            self.refresh();
+        }
+        // Glyph and SVG tiles past their budget are removed at the start of a full refresh,
+        // which this schedules.
+        if self.glyph_cache.over_tile_budget() {
             self.refresh();
         }
         self.needs_present.set(true);
@@ -6690,6 +6723,7 @@ impl Window {
             }),
         };
 
+        let inserted_tile_bytes = &mut self.glyph_cache.inserted_tile_bytes;
         let Some(tile) =
             self.sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
@@ -6697,6 +6731,7 @@ impl Window {
                     else {
                         return Ok(None);
                     };
+                    *inserted_tile_bytes += bytes.len();
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
         else {
@@ -6904,6 +6939,11 @@ impl Window {
             &self.rendered_frame.painted_images,
             &self.next_frame.painted_images,
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_glyph_atlas_bytes(&mut self, max_bytes: usize) {
+        self.glyph_cache.max_tile_bytes = max_bytes;
     }
 
     #[cfg(test)]
@@ -13948,6 +13988,89 @@ mod tests {
                 (quads, quad_capacity, hitbox_capacity, operations)
             );
         }
+    }
+
+    /// Paints an SVG icon at a size that grows by a pixel each time the view renders, as a
+    /// zoom does, so each frame adds an SVG tile of a new size to the atlas.
+    struct GrowingIconView {
+        side: Rc<Cell<f32>>,
+    }
+
+    impl Render for GrowingIconView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let side = self.side.get();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    window
+                        .paint_svg(
+                            Bounds::new(point(px(0.), px(0.)), size(px(side), px(side))),
+                            "icons/growing.svg".into(),
+                            Some(
+                                br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#,
+                            ),
+                            crate::TransformationMatrix::unit(),
+                            hsla(0., 0., 0., 1.),
+                            cx,
+                        )
+                        .unwrap();
+                },
+            )
+            .size_full()
+        }
+    }
+
+    fn svg_icon_key(side: f32, scale_factor: f32) -> AtlasKey {
+        let device_side =
+            DevicePixels((side * scale_factor * super::SMOOTH_SVG_SCALE_FACTOR).ceil() as i32);
+        AtlasKey::Svg(RenderSvgParams {
+            path: "icons/growing.svg".into(),
+            size: size(device_side, device_side),
+        })
+    }
+
+    #[gpui::test]
+    fn test_glyph_and_svg_tiles_are_bounded_by_a_byte_budget(cx: &mut TestAppContext) {
+        let side = Rc::new(Cell::new(10.));
+        let (view, cx) = cx.add_window_view(|window, _| {
+            // Room for the tiles of a few sizes only.
+            window.set_max_glyph_atlas_bytes(4 * 64 * 64);
+            GrowingIconView { side: side.clone() }
+        });
+        let scale_factor = cx.update(|window, _| window.scale_factor());
+        let draw = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.rendered_frame.scene.monochrome_sprites.len()
+            })
+        };
+        assert_eq!(draw(cx), 1);
+        let first_key = svg_icon_key(10., scale_factor);
+        assert!(cx.update(|window, _| window.has_atlas_key(&first_key)));
+
+        // Growing the icon adds a tile per size, until the budget removes the old ones.
+        let mut evicted_at = None;
+        for step in 1..64 {
+            side.set(10. + step as f32);
+            view.update(cx, |_, cx| cx.notify());
+            assert_eq!(draw(cx), 1, "the icon is painted at every size");
+            if !cx.update(|window, _| window.has_atlas_key(&first_key)) {
+                evicted_at = Some(step);
+                break;
+            }
+        }
+        assert!(
+            evicted_at.is_some(),
+            "the first size's tile was never removed"
+        );
+        // The size painted last keeps a tile, rasterized again if it was removed.
+        let current_key = svg_icon_key(side.get(), scale_factor);
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.update(|window, _| window.has_atlas_key(&current_key)));
+        assert!(cx.update(|window, _| !window.glyph_cache.over_tile_budget()));
     }
 
     #[gpui::test]
