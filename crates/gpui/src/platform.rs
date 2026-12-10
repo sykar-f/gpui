@@ -3610,9 +3610,7 @@ pub(crate) fn decode_static_image_from_decoder(
     image.apply_orientation(orientation);
 
     let mut data = image.into_rgba8();
-    for pixel in data.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
+    crate::swap_rgba_to_bgra_pixels(&mut data);
 
     Ok(SmallVec::from_elem(Frame::new(data), 1))
 }
@@ -3626,10 +3624,7 @@ fn decode_animated_frames<'a>(
     for frame in decoder.into_frames() {
         match frame {
             Ok(mut frame) => {
-                // Convert from RGBA to BGRA.
-                for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
+                crate::swap_rgba_to_bgra_pixels(frame.buffer_mut());
                 frames.push(frame);
             }
             Err(err) => {

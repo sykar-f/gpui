@@ -63,6 +63,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: The text system keeps the raster bounds of at most 14,336 glyphs, about 800 KB, instead of those of every glyph painted at every size, scale, subpixel position and color dilation since the app started.
 - gpui: A window's line glyph cache keeps each line in an allocation of its own, so the free buckets of its table take 40 bytes each instead of 552: about 120-250 KB less per window in the RealisticUi benchmarks.
 - gpui: Clipping glyphs and primitives to the content mask and intersecting content masks compare coordinates as floats instead of through the total order of `Pixels` and `ScaledPixels`. `ContentMask::<Pixels>::intersect` gives the same result for coordinates that are not NaN; with a NaN coordinate, it no longer orders NaN above or below every other value.
+- gpui: Decoded images and rasterized SVGs are converted to BGRA, and SVGs un-premultiplied, a whole pixel at a time in vectorizable loops, with the same results: rasterizing an SVG takes about a quarter fewer instructions.
 
 - gpui: A line wrapped at more than one width runs the Unicode line breaker once: its break opportunities are kept with the cached line from its second wrap on.
 - gpui: `StyledText` with highlights builds its text runs only when the text is measured, so highlighted text that did not change no longer rebuilds and compares them every frame.

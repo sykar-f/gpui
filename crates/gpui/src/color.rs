@@ -33,6 +33,49 @@ pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
     }
 }
 
+/// Applies `convert` to each whole 4-byte pixel of `bytes`, read as a little-endian `u32`
+/// so that the first byte is the low one.
+///
+/// Converting whole pixels as words, without branches, lets the compiler vectorize the
+/// loop; swapping bytes within each pixel's slice does not.
+#[inline(always)]
+fn convert_pixels(bytes: &mut [u8], convert: impl Fn(u32) -> u32) {
+    let (pixels, _) = bytes.as_chunks_mut::<4>();
+    for pixel in pixels {
+        *pixel = convert(u32::from_le_bytes(*pixel)).to_le_bytes();
+    }
+}
+
+/// Swaps the first and third byte of a pixel word: RGBA to BGRA, or back.
+#[inline(always)]
+fn swap_red_and_blue(pixel: u32) -> u32 {
+    (pixel & 0xff00_ff00) | ((pixel >> 16) & 0xff) | ((pixel & 0xff) << 16)
+}
+
+/// Converts RGBA pixels to BGRA in place. Trailing bytes that don't make a whole pixel
+/// are left as they are.
+pub(crate) fn swap_rgba_to_bgra_pixels(bytes: &mut [u8]) {
+    convert_pixels(bytes, swap_red_and_blue);
+}
+
+/// Converts RGBA pixels with premultiplied alpha to BGRA with straight alpha in place, as
+/// [`swap_rgba_pa_to_bgra`] does to one pixel, with the same results. Trailing bytes that
+/// don't make a whole pixel are left as they are.
+pub(crate) fn swap_rgba_pa_to_bgra_pixels(bytes: &mut [u8]) {
+    convert_pixels(bytes, |pixel| {
+        let alpha = pixel >> 24;
+        // Dividing by one leaves a transparent pixel as it is, as the per-pixel version
+        // does by skipping it. The division is the per-pixel version's, so that rounding
+        // is unchanged.
+        let divisor = if alpha == 0 { 1.0 } else { alpha as f32 / 255. };
+        let unpremultiply = |channel: u32| (channel as f32 / divisor) as u8 as u32;
+        let red = unpremultiply(pixel & 0xff);
+        let green = unpremultiply((pixel >> 8) & 0xff);
+        let blue = unpremultiply((pixel >> 16) & 0xff);
+        blue | (green << 8) | (red << 16) | (alpha << 24)
+    });
+}
+
 /// An RGBA color
 #[derive(PartialEq, Clone, Copy, Default)]
 #[repr(C)]
@@ -1066,5 +1109,74 @@ mod tests {
         };
         assert!((color.opacity(0.5).a - 0.4).abs() < 1e-6);
         assert_eq!(color.opacity(2.0).a, 0.8);
+    }
+
+    fn swap_rgba_to_bgra_per_pixel(bytes: &mut [u8]) {
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+
+    fn swap_rgba_pa_to_bgra_per_pixel(bytes: &mut [u8]) {
+        for pixel in bytes.chunks_exact_mut(4) {
+            swap_rgba_pa_to_bgra(pixel);
+        }
+    }
+
+    fn random_buffers() -> Vec<Vec<u8>> {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        // Lengths that aren't whole pixels or whole vectors of pixels.
+        [
+            0, 1, 3, 4, 5, 7, 15, 16, 17, 63, 64, 65, 255, 1021, 4096, 4099,
+        ]
+        .into_iter()
+        .map(|len| (0..len).map(|_| rng.random()).collect())
+        .collect()
+    }
+
+    #[test]
+    fn test_swap_rgba_to_bgra_pixels_matches_per_pixel_swap() {
+        for buffer in random_buffers() {
+            // Also from an odd offset, so the pixels aren't aligned to 4 bytes.
+            for offset in [0, 1] {
+                let mut expected = buffer.clone();
+                let mut actual = buffer.clone();
+                if offset > expected.len() {
+                    continue;
+                }
+                swap_rgba_to_bgra_per_pixel(&mut expected[offset..]);
+                swap_rgba_to_bgra_pixels(&mut actual[offset..]);
+                assert_eq!(actual, expected, "length {}, offset {offset}", buffer.len());
+            }
+        }
+    }
+
+    #[test]
+    fn test_swap_rgba_pa_to_bgra_pixels_matches_per_pixel_conversion() {
+        // Every channel value with every alpha, in each channel position.
+        let mut exhaustive = Vec::with_capacity(256 * 256 * 4);
+        for alpha in 0..=255u8 {
+            for value in 0..=255u8 {
+                exhaustive.extend_from_slice(&[value, value / 2, 255 - value, alpha]);
+            }
+        }
+        let mut expected = exhaustive.clone();
+        swap_rgba_pa_to_bgra_per_pixel(&mut expected);
+        swap_rgba_pa_to_bgra_pixels(&mut exhaustive);
+        assert_eq!(exhaustive, expected);
+
+        for buffer in random_buffers() {
+            for offset in [0, 1] {
+                if offset > buffer.len() {
+                    continue;
+                }
+                let mut expected = buffer.clone();
+                let mut actual = buffer.clone();
+                swap_rgba_pa_to_bgra_per_pixel(&mut expected[offset..]);
+                swap_rgba_pa_to_bgra_pixels(&mut actual[offset..]);
+                assert_eq!(actual, expected, "length {}, offset {offset}", buffer.len());
+            }
+        }
     }
 }

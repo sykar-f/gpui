@@ -1,6 +1,6 @@
 use crate::{
     AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
-    swap_rgba_pa_to_bgra,
+    swap_rgba_pa_to_bgra_pixels,
 };
 use gpui_util::collections::FxHashMap;
 use image::Frame;
@@ -267,9 +267,7 @@ impl SvgRenderer {
         let mut buffer =
             image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
 
-        for pixel in buffer.chunks_exact_mut(4) {
-            swap_rgba_pa_to_bgra(pixel);
-        }
+        swap_rgba_pa_to_bgra_pixels(&mut buffer);
 
         let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
         image.scale_factor = image_scale_factor;
