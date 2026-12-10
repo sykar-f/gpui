@@ -35,6 +35,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "image_decode"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "focus_cleanup"
 harness = false
 required-features = ["bench-support"]
@@ -71,6 +76,7 @@ gpui.workspace = true
 [dev-dependencies]
 bench_metrics.workspace = true
 criterion.workspace = true
+image.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true

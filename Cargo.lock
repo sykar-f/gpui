@@ -2259,6 +2259,7 @@ dependencies = [
  "gpui_platform_web",
  "gpui_platform_windows",
  "gpui_renderer_wgpu",
+ "image",
 ]
 
 [[package]]
