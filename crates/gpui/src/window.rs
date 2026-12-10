@@ -1813,8 +1813,9 @@ enum InputModality {
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
-/// How many bytes of glyph and SVG tiles a window adds to its atlas before it removes them all
-/// and rasterizes again those it still paints. The atlas keeps glyph and SVG tiles for as long
+/// How many bytes of glyph and SVG tiles a window adds to its atlas, beyond those of what it
+/// showed when it last removed them, before it removes them all and rasterizes again those it
+/// still paints. The atlas keeps glyph and SVG tiles for as long
 /// as the scale factor stays the same, so without a bound every size a font or icon was ever
 /// drawn at would stay for the life of the window.
 const MAX_GLYPH_ATLAS_BYTES: usize = 32 * 1024 * 1024;
@@ -1869,23 +1870,63 @@ fn quantize_glyph_axis(scaled: f32, variants: u8) -> (f32, u8) {
 /// atlas was cleared or glyph tiles were removed.
 struct WindowGlyphCache {
     entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
-    /// Bytes of glyph and SVG tiles the window added to its atlas since it last removed them
-    /// all, which [`MAX_GLYPH_ATLAS_BYTES`] bounds.
-    inserted_tile_bytes: usize,
+    tile_bytes: GlyphTileBytes,
     max_tile_bytes: usize,
+}
+
+/// The bytes of glyph and SVG tiles a window added to its atlas, which
+/// [`MAX_GLYPH_ATLAS_BYTES`] bounds.
+#[derive(Default)]
+struct GlyphTileBytes {
+    /// Added since the window last removed its glyph and SVG tiles, or the atlas lost them.
+    inserted: usize,
+    /// What the frame that removed them rasterized again: the tiles of what was visible then.
+    /// The budget counts on top of it, so content whose tiles alone exceed the budget doesn't
+    /// make every frame remove and rasterize everything again, and the next removal waits
+    /// until the atlas has grown by the whole budget past what the window shows.
+    visible: usize,
+    /// Set by the frame that removed the tiles, whose end records `visible`.
+    removed_this_frame: bool,
+    /// How many tiles were rasterized in all, for tests.
+    #[cfg(test)]
+    rasterized_tiles: usize,
+}
+
+impl GlyphTileBytes {
+    fn add(&mut self, bytes: usize) {
+        self.inserted += bytes;
+        #[cfg(test)]
+        {
+            self.rasterized_tiles += 1;
+        }
+    }
+
+    /// Starts counting again: the window removed its glyph and SVG tiles, or the atlas lost
+    /// them, and the frame being drawn rasterizes again those it paints.
+    fn tiles_removed(&mut self) {
+        self.inserted = 0;
+        self.visible = 0;
+        self.removed_this_frame = true;
+    }
+
+    fn finish_frame(&mut self) {
+        if mem::take(&mut self.removed_this_frame) {
+            self.visible = self.inserted;
+        }
+    }
 }
 
 impl WindowGlyphCache {
     fn new() -> Self {
         Self {
             entries: FxHashMap::default(),
-            inserted_tile_bytes: 0,
+            tile_bytes: GlyphTileBytes::default(),
             max_tile_bytes: MAX_GLYPH_ATLAS_BYTES,
         }
     }
 
     fn over_tile_budget(&self) -> bool {
-        self.inserted_tile_bytes > self.max_tile_bytes
+        self.tile_bytes.inserted > self.tile_bytes.visible.saturating_add(self.max_tile_bytes)
     }
 
     fn clear(&mut self) {
@@ -1906,12 +1947,12 @@ impl WindowGlyphCache {
         let tile = if raster_bounds.is_zero() {
             None
         } else {
-            let inserted_tile_bytes = &mut self.inserted_tile_bytes;
+            let tile_bytes = &mut self.tile_bytes;
             let tile = sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
                     let (size, bytes) =
                         text_system.rasterize_glyph_with_bounds(&params, raster_bounds)?;
-                    *inserted_tile_bytes += bytes.len();
+                    tile_bytes.add(bytes.len());
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
                 .context("missing atlas tile for glyph")?;
@@ -4755,6 +4796,7 @@ impl Window {
                 });
                 self.sprite_atlas.take_glyphs_invalidated();
                 self.glyph_cache.clear();
+                self.glyph_cache.tile_bytes.tiles_removed();
                 self.line_glyph_cache.clear();
                 self.last_atlas_scale_factor = scale_factor;
             } else if self.glyph_cache.over_tile_budget() && self.refreshing {
@@ -4765,10 +4807,11 @@ impl Window {
                     .remove_where(&mut |key| matches!(key, AtlasKey::Glyph(_) | AtlasKey::Svg(_)));
                 self.sprite_atlas.take_glyphs_invalidated();
                 self.glyph_cache.clear();
-                self.glyph_cache.inserted_tile_bytes = 0;
+                self.glyph_cache.tile_bytes.tiles_removed();
                 self.line_glyph_cache.clear();
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
+                self.glyph_cache.tile_bytes.tiles_removed();
                 self.line_glyph_cache.clear();
             }
             // The last draw's elements are gone, so the pools hold every box they took.
@@ -4889,7 +4932,9 @@ impl Window {
             self.refresh();
         }
         // Glyph and SVG tiles past their budget are removed at the start of a full refresh,
-        // which this schedules.
+        // which this schedules. A frame that just removed them only counts what it painted,
+        // which the budget then counts on top of, so it never schedules another.
+        self.glyph_cache.tile_bytes.finish_frame();
         if self.glyph_cache.over_tile_budget() {
             self.refresh();
         }
@@ -6723,7 +6768,7 @@ impl Window {
             }),
         };
 
-        let inserted_tile_bytes = &mut self.glyph_cache.inserted_tile_bytes;
+        let tile_bytes = &mut self.glyph_cache.tile_bytes;
         let Some(tile) =
             self.sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
@@ -6731,7 +6776,7 @@ impl Window {
                     else {
                         return Ok(None);
                     };
-                    *inserted_tile_bytes += bytes.len();
+                    tile_bytes.add(bytes.len());
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
         else {
@@ -14071,6 +14116,45 @@ mod tests {
         });
         assert!(cx.update(|window, _| window.has_atlas_key(&current_key)));
         assert!(cx.update(|window, _| !window.glyph_cache.over_tile_budget()));
+    }
+
+    #[gpui::test]
+    fn test_visible_tiles_past_the_byte_budget_do_not_refresh_forever(cx: &mut TestAppContext) {
+        // One icon whose tile alone is larger than the budget, as a full-window `svg()` on a
+        // large display is larger than the real one.
+        let side = Rc::new(Cell::new(20.));
+        let (_, cx) = cx.add_window_view(|window, _| {
+            window.set_max_glyph_atlas_bytes(16);
+            GrowingIconView { side: side.clone() }
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let rasterized_before =
+            cx.update(|window, _| window.glyph_cache.tile_bytes.rasterized_tiles);
+
+        // Nothing changes, so the window draws what it has to and then goes idle.
+        let mut frames = 0;
+        while frames < 8 && cx.update(|window, _| window.invalidator.is_dirty()) {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(
+                cx.update(|window, _| window.rendered_frame.scene.monochrome_sprites.len()),
+                1,
+                "the icon is painted in every frame"
+            );
+            frames += 1;
+        }
+        assert!(
+            !cx.update(|window, _| window.invalidator.is_dirty()),
+            "the window still schedules frames after {frames} frames"
+        );
+        let rasterized = cx.update(|window, _| window.glyph_cache.tile_bytes.rasterized_tiles)
+            - rasterized_before;
+        assert!(
+            rasterized <= 1,
+            "the icon was rasterized {rasterized} more times with nothing changing"
+        );
     }
 
     #[gpui::test]
