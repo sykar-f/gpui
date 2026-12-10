@@ -1499,6 +1499,9 @@ mod tests {
         /// Makes `paint_line` paint every glyph itself rather than from the line glyph cache,
         /// to compare against.
         pub(super) static LINE_GLYPH_CACHE_DISABLED: Cell<bool> = const { Cell::new(false) };
+        /// Added to the dilation `GlyphParamsTextSystem` gives every color, to change it
+        /// between frames.
+        pub(super) static DILATION_SHIFT: Cell<u8> = const { Cell::new(0) };
     }
 
     /// The primitives a paint left in the scene, and how many layers it opened.
@@ -1800,7 +1803,7 @@ mod tests {
             }
         }
         fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
-            (color.l * 4.).round() as u8
+            (color.l * 4.).round() as u8 + DILATION_SHIFT.get()
         }
     }
 
@@ -2140,12 +2143,15 @@ mod tests {
         {
             frame.set(frame_ix);
             crate::platform::SUBPIXEL_RENDERING_SUPPORTED.set(subpixel);
+            // The colors' dilations change between frames that keep the scale and the rendering.
+            DILATION_SHIFT.set(matches!(frame_ix, 1 | 6) as u8);
             cx.simulate_window_scale_factor_change(window.into(), scale);
             cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         }
         assert!(painted_frames.borrow().contains(&3));
         crate::platform::SUBPIXEL_RENDERING_SUPPORTED.set(false);
+        DILATION_SHIFT.set(0);
         cx.quit();
     }
 
