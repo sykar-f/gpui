@@ -1709,6 +1709,95 @@ mod tests {
         assert_eq!(preview_origin(cx), None);
     }
 
+    /// A title bar in a cached view keeps its window control areas in the frames that
+    /// reuse the view, replayed by itself or inside a cached view around it.
+    #[gpui::test]
+    fn reused_cached_view_keeps_its_window_control_areas(cx: &mut TestAppContext) {
+        struct TitleBar;
+
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("drag")
+                            .size(px(20.))
+                            .window_control_area(crate::WindowControlArea::Drag),
+                    )
+                    .child(
+                        div()
+                            .id("close")
+                            .size(px(20.))
+                            .window_control_area(crate::WindowControlArea::Close),
+                    )
+            }
+        }
+
+        /// What the platform is told is under the pointer, as `on_hit_test_window_control`
+        /// answers it.
+        fn control_area(
+            window: AnyWindowHandle,
+            cx: &mut TestAppContext,
+        ) -> Option<crate::WindowControlArea> {
+            cx.update_window(window, |_, window, _| {
+                window
+                    .rendered_frame
+                    .window_control_hitboxes
+                    .iter()
+                    .find(|(_, hitbox)| hitbox.is_hovered(window))
+                    .map(|(area, _)| *area)
+            })
+            .expect("window should be open")
+        }
+
+        for nested in [false, true] {
+            let title_bar: AnyView = cx.new(|_| TitleBar).into();
+            let wrapper = cx.new(|_| Wrapper {
+                inner: title_bar.clone(),
+                renders: Rc::new(Cell::new(0)),
+            });
+            let child = if nested {
+                wrapper.clone().into()
+            } else {
+                title_bar
+            };
+            let window = cx.add_window(|_, _| Root { child: Some(child) });
+            let handle: AnyWindowHandle = window.into();
+            draw(handle, cx);
+            dispatch(handle, mouse_move(5., 25., None), cx);
+            draw(handle, cx);
+            assert_eq!(
+                control_area(handle, cx),
+                Some(crate::WindowControlArea::Close),
+                "nested: {nested}"
+            );
+
+            // The root is drawn again and replays the cached view.
+            window
+                .update(cx, |_, _, cx| cx.notify())
+                .expect("window should be open");
+            draw(handle, cx);
+            assert_eq!(
+                control_area(handle, cx),
+                Some(crate::WindowControlArea::Close),
+                "nested: {nested}"
+            );
+
+            // The wrapper is drawn again and reuses the title bar from that replay.
+            wrapper.update(cx, |_, cx| cx.notify());
+            draw(handle, cx);
+            dispatch(handle, mouse_move(5., 5., None), cx);
+            assert_eq!(
+                control_area(handle, cx),
+                Some(crate::WindowControlArea::Drag),
+                "nested: {nested}"
+            );
+        }
+    }
+
     /// Files dragged into the window start a drag there, so cached drop targets draw their
     /// drag-over style, even when the pointer enters where the previous drag left it.
     #[gpui::test]

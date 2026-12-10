@@ -1315,6 +1315,7 @@ pub(crate) struct PaintIndex {
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
+    window_control_hitboxes_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
@@ -1359,6 +1360,12 @@ impl PaintIndex {
                 start.cursor_styles_index,
                 end.cursor_styles_index,
                 new_start.cursor_styles_index,
+            )?,
+            window_control_hitboxes_index: rebase_index(
+                self.window_control_hitboxes_index,
+                start.window_control_hitboxes_index,
+                end.window_control_hitboxes_index,
+                new_start.window_control_hitboxes_index,
             )?,
             accessed_element_states_index: rebase_index(
                 self.accessed_element_states_index,
@@ -5399,6 +5406,7 @@ impl Window {
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -5427,6 +5435,12 @@ impl Window {
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
                 .iter()
                 .cloned(),
+        );
+        // The hitboxes the window controls are on were replayed with the view's prepaint,
+        // keeping their ids.
+        self.next_frame.window_control_hitboxes.extend_from_slice(
+            &self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index],
         );
         self.next_frame.input_handlers.extend(
             self.rendered_frame.input_handlers
