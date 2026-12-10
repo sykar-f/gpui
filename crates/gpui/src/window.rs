@@ -6603,7 +6603,7 @@ impl Window {
             + 'static,
     {
         self.request_keyed_measure(
-            &style,
+            Some(&style),
             (),
             |_, _| false,
             move |_, known_dimensions, available_space, _, window, cx| {
@@ -6633,7 +6633,7 @@ impl Window {
             + 'static,
     {
         self.request_keyed_measure(
-            &style,
+            Some(&style),
             key,
             |key, previous| key == previous,
             move |_, known_dimensions, available_space, _, window, cx| {
@@ -6644,10 +6644,11 @@ impl Window {
 
     /// Like [`Self::request_keyed_measured_layout`], but `reuse` decides whether a key measures
     /// the same as the previous one, and `measure` is given the key and whether this is
-    /// the node's final measurement rather than a sizing probe.
+    /// the node's final measurement rather than a sizing probe. A `style` of `None` is
+    /// `Style::default()`, which a retained node tells is unchanged without comparing it.
     pub(crate) fn request_keyed_measure<K, F>(
         &mut self,
-        style: &Style,
+        style: Option<&Style>,
         key: K,
         reuse: fn(&mut K, &mut K) -> bool,
         measure: F,
@@ -6669,9 +6670,17 @@ impl Window {
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
         let scope = self.layout_scope();
+        let (style, refinement) = match style {
+            Some(style) => (style, None),
+            None => (
+                crate::taffy::default_style(),
+                Some(crate::taffy::default_refinement()),
+            ),
+        };
         self.layout_engine.as_mut().unwrap().request_keyed_measure(
             scope,
             style,
+            refinement,
             rem_size,
             scale_factor,
             key,

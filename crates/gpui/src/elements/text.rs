@@ -15,7 +15,7 @@ use std::{
     mem,
     ops::{Deref, DerefMut, Range},
     rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 /// An [`Element`] that renders text.
@@ -912,9 +912,8 @@ impl TextLayout {
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
-        static DEFAULT_STYLE: LazyLock<crate::Style> = LazyLock::new(crate::Style::default);
         window.request_keyed_measure(
-            &DEFAULT_STYLE,
+            None,
             self.measurement(text, runs, window),
             TextMeasure::reuse_measurement,
             TextMeasure::measure,

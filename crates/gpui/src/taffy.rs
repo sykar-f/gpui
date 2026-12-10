@@ -9,7 +9,7 @@ use crate::{
 use gpui_util::collections::FxHashMap;
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Range};
+use std::{any::Any, fmt::Debug, ops::Range, sync::LazyLock};
 use taffy::{
     TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
@@ -219,6 +219,25 @@ struct CachedNode {
     stretched: bool,
 }
 
+/// `Style::default()`, which requests pass with [`default_refinement`] to say that their
+/// style is the default one.
+pub(crate) fn default_style() -> &'static Style {
+    static DEFAULT_STYLE: LazyLock<Style> = LazyLock::new(Style::default);
+    &DEFAULT_STYLE
+}
+
+/// The refinement that refines nothing. A request that passes this very instance, which
+/// can't change, has the default style, which a node that had it too can tell without
+/// comparing any field.
+pub(crate) fn default_refinement() -> &'static StyleRefinement {
+    static DEFAULT_REFINEMENT: LazyLock<StyleRefinement> = LazyLock::new(StyleRefinement::default);
+    &DEFAULT_REFINEMENT
+}
+
+fn is_default_refinement(refinement: &StyleRefinement) -> bool {
+    std::ptr::eq(refinement, default_refinement())
+}
+
 /// What a node's Taffy style was converted from.
 enum LayoutSource {
     /// The style's layout fields.
@@ -226,6 +245,8 @@ enum LayoutSource {
     /// The layout fields of the refinement that `Style::default()` was refined with to
     /// give the style. Comparing these is cheaper: most of them are `None`.
     Refined(LayoutRefinement),
+    /// `Style::default()`, requested with [`default_refinement`].
+    Default { rem_size: Pixels, scale_factor: f32 },
 }
 
 impl LayoutSource {
@@ -236,10 +257,19 @@ impl LayoutSource {
         scale_factor: f32,
     ) -> Self {
         match refinement {
-            Some(refinement) => {
-                Self::Refined(LayoutRefinement::new(refinement, rem_size, scale_factor))
-            }
+            Some(refinement) => Self::refined(refinement, rem_size, scale_factor),
             None => Self::Resolved(style),
+        }
+    }
+
+    fn refined(refinement: &StyleRefinement, rem_size: Pixels, scale_factor: f32) -> Self {
+        if is_default_refinement(refinement) {
+            Self::Default {
+                rem_size,
+                scale_factor,
+            }
+        } else {
+            Self::Refined(LayoutRefinement::new(refinement, rem_size, scale_factor))
         }
     }
 
@@ -258,7 +288,18 @@ impl LayoutSource {
                 source.matches(refinement, rem_size, scale_factor)
             }
             (Self::Resolved(source), _) => source.matches(style, rem_size, scale_factor),
-            (Self::Refined(_), None) => false,
+            (
+                Self::Default {
+                    rem_size: source_rem_size,
+                    scale_factor: source_scale_factor,
+                },
+                Some(refinement),
+            ) => {
+                is_default_refinement(refinement)
+                    && *source_rem_size == rem_size
+                    && *source_scale_factor == scale_factor
+            }
+            (Self::Refined(_) | Self::Default { .. }, None) => false,
         }
     }
 }
@@ -378,6 +419,7 @@ impl TaffyLayoutEngine {
         &mut self,
         (scope, position): (PathHash, u64),
         style: &Style,
+        refinement: Option<&StyleRefinement>,
         rem_size: Pixels,
         scale_factor: f32,
         key: K,
@@ -396,7 +438,14 @@ impl TaffyLayoutEngine {
             ) -> Size<Pixels>
             + 'static,
     {
-        let id = self.acquire_node((scope, position), style, None, rem_size, scale_factor, &[]);
+        let id = self.acquire_node(
+            (scope, position),
+            style,
+            refinement,
+            rem_size,
+            scale_factor,
+            &[],
+        );
         let key_id = node_key(id);
         // A measure that measures the same as the node's previous one keeps the sizes
         // Taffy cached from it; any other must invalidate them. Updating a same-type
@@ -479,11 +528,7 @@ impl TaffyLayoutEngine {
                 );
                 if let (LayoutSource::Resolved(_), Some(refinement)) = (&node.source, refinement) {
                     // Compares the refinement next time, which is cheaper.
-                    node.source = LayoutSource::Refined(LayoutRefinement::new(
-                        refinement,
-                        rem_size,
-                        scale_factor,
-                    ));
+                    node.source = LayoutSource::refined(refinement, rem_size, scale_factor);
                 }
             }
             if !taffy.child_ids(id).eq(children.iter().copied()) {
@@ -2162,6 +2207,33 @@ mod tests {
                 sized(60., true),
                 sized(40., false),
             ],
+        );
+    }
+
+    #[crate::test]
+    fn node_switches_between_text_and_divs(cx: &mut TestAppContext) {
+        // Text requests the default style by marker, a div by its refinement, a measured
+        // leaf by its resolved style. The same node serves each in turn.
+        let child = |kind: usize| {
+            frame(move |_| {
+                let child = match kind {
+                    0 => "Some text".into_any_element(),
+                    1 => div().size(px(20.)).into_any_element(),
+                    2 => div().into_any_element(),
+                    _ => MeasuredLeaf::new(size(px(30.), px(5.))).into_any_element(),
+                };
+                div()
+                    .flex()
+                    .child(div().flex().debug_selector(|| "wrapper".into()).child(child))
+                    .into_any_element()
+            })
+        };
+        assert_frames_match_uncached(
+            cx,
+            [0, 0, 1, 0, 2, 2, 0, 3, 0, 3, 1]
+                .into_iter()
+                .map(child)
+                .collect(),
         );
     }
 
