@@ -4589,6 +4589,42 @@ mod test {
         assert!(observed_release_first.get());
     }
 
+    #[gpui::test]
+    fn test_frame_request_releases_entities_dropped_on_other_threads(cx: &mut TestAppContext) {
+        let model = cx.new(|_| Model);
+        let (window, _, renders) = add_reader(cx, &model);
+        let dropped = cx.new(|_| Released);
+        let (view, platform_window) = window
+            .update(cx, |_, window, _| {
+                (
+                    window.root::<Reader>().flatten().unwrap(),
+                    window.platform_window.as_test().unwrap().clone(),
+                )
+            })
+            .unwrap();
+        cx.update(|cx| {
+            cx.observe_release(&dropped, move |_, cx| view.update(cx, |_, cx| cx.notify()))
+                .detach();
+        });
+        // Frame requests below go straight to the window's frame callback, without
+        // updating the App first.
+        let request_frame =
+            || platform_window.simulate_frame_request(crate::RequestFrameOptions::default());
+
+        // A request to a clean window draws nothing.
+        let before = renders.get();
+        request_frame();
+        request_frame();
+        assert_eq!(renders.get(), before);
+
+        // An entity dropped on another thread, whose release notifies the view, is
+        // released by the next frame request, which then redraws the window.
+        std::thread::spawn(move || drop(dropped)).join().unwrap();
+        assert_eq!(renders.get(), before);
+        request_frame();
+        assert_eq!(renders.get(), before + 1);
+    }
+
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
     }

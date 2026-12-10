@@ -96,6 +96,14 @@ pub(crate) struct SharedRefCounts {
     has_dropped: AtomicBool,
 }
 
+impl SharedRefCounts {
+    /// Whether an entity was dropped since the effect cycle last released dropped
+    /// entities, so that an update would release it.
+    pub(crate) fn has_dropped(&self) -> bool {
+        self.has_dropped.load(Acquire)
+    }
+}
+
 impl std::ops::Deref for SharedRefCounts {
     type Target = RwLock<EntityRefCounts>;
 

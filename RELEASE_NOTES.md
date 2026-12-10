@@ -66,6 +66,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Decoded images and rasterized SVGs are converted to BGRA, and SVGs un-premultiplied, a whole pixel at a time in vectorizable loops, with the same results: rasterizing an SVG takes about a quarter fewer instructions.
 - gpui: Flushing effects no longer takes two write locks before each effect to look for dropped entities and focus handles when none were dropped.
 - gpui: `BackgroundExecutor::timer` no longer dispatches a wrapping task to the background threads twice per timer: awaiting 100 short timers takes about 40% fewer instructions. Under a test dispatcher, timers are spawned as before.
+- gpui: A frame request to a window with nothing to draw, present or release no longer updates the App: an idle display-link or frame-timer tick costs about half as many instructions.
 
 - gpui: A line wrapped at more than one width runs the Unicode line breaker once: its break opportunities are kept with the cached line from its second wrap on.
 - gpui: `StyledText` with highlights builds its text runs only when the text is measured, so highlighted text that did not change no longer rebuilds and compares them every frame.

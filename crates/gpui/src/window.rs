@@ -2399,6 +2399,8 @@ impl Window {
             }
         }));
         platform_window.on_request_frame(Box::new({
+            let entity_ref_counts = Arc::downgrade(&cx.entities.ref_counts_drop_handle());
+            let focus_handles = Arc::downgrade(&cx.focus_handles);
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
             let active = active.clone();
@@ -2406,6 +2408,18 @@ impl Window {
             let scene_animation_interval = scene_animation_interval.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
+            // Whether updating the App would release entities or focus handles dropped
+            // since the last update, whose release callbacks may invalidate the window.
+            let has_dropped_handles = move || {
+                entity_ref_counts
+                    .upgrade()
+                    .is_some_and(|ref_counts| ref_counts.has_dropped())
+                    || focus_handles.upgrade().is_some_and(|focus_handles| {
+                        focus_handles
+                            .has_dropped
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    })
+            };
             let mut deferred_force_render = false;
             let mut frame_pacer = FramePacer::default();
             move |request_frame_options| {
@@ -2449,15 +2463,30 @@ impl Window {
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
-                let power_state = handle
-                    .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
-                    .with_context(|| {
-                        format!(
-                            "reading power state for frame request for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err();
+                // The power state only matters to a request with demand. Without
+                // demand, and with nothing dropped to release, updating the App would
+                // change nothing, so an idle tick doesn't update it at all. Demand
+                // is computed again below, after the update, as it can create some.
+                let has_demand_before_update = invalidator.is_dirty()
+                    || force_render
+                    || !next_frame_callbacks.borrow().is_empty()
+                    || request_frame_options.require_presentation
+                    || needs_present.get()
+                    || input_rate_tracker.borrow().is_high_rate()
+                    || scene_animation_interval.get().is_some();
+                let power_state = if has_demand_before_update || has_dropped_handles() {
+                    handle
+                        .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
+                        .with_context(|| {
+                            format!(
+                                "reading power state for frame request for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err()
+                } else {
+                    None
+                };
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
@@ -2603,22 +2632,29 @@ impl Window {
                         .log_err();
                 }
 
-                handle
-                    .update(&mut cx, |_, window, _| {
-                        if window.invalidator.is_dirty()
-                            || !window.next_frame_callbacks.borrow().is_empty()
-                            || window.scene_animation_interval.get().is_some()
-                        {
-                            window.platform_window.schedule_frame();
-                        }
-                    })
-                    .with_context(|| {
-                        format!(
-                            "scheduling follow-up frame for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err();
+                // These are the window's own cells, so an update would find the same
+                // follow-up demand; without it or anything to release, skip the update.
+                let has_follow_up_demand = invalidator.is_dirty()
+                    || !next_frame_callbacks.borrow().is_empty()
+                    || scene_animation_interval.get().is_some();
+                if has_follow_up_demand || has_dropped_handles() {
+                    handle
+                        .update(&mut cx, |_, window, _| {
+                            if window.invalidator.is_dirty()
+                                || !window.next_frame_callbacks.borrow().is_empty()
+                                || window.scene_animation_interval.get().is_some()
+                            {
+                                window.platform_window.schedule_frame();
+                            }
+                        })
+                        .with_context(|| {
+                            format!(
+                                "scheduling follow-up frame for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
+                }
 
                 // Platforms that stop requesting frames for idle windows only
                 // deliver another request after a wakeup. If demand remains
