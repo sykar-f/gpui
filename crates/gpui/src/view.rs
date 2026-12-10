@@ -6,13 +6,16 @@ use crate::{
 };
 use crate::{Empty, Window};
 use anyhow::Result;
-use gpui_util::collections::FxHashSet;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use refineable::Refineable;
+use smallvec::SmallVec;
 use std::mem;
 use std::{
     any::{TypeId, type_name},
+    cell::RefCell,
     fmt,
     ops::Range,
+    rc::Rc,
 };
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
@@ -318,7 +321,112 @@ struct ViewElementState {
     cache_key: ViewElementCacheKey,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
+    /// Each is registered in `entity_readers` for as long as this state lives.
     accessed_entities: FxHashSet<EntityId>,
+    view_id: EntityId,
+    entity_readers: Rc<RefCell<EntityReaders>>,
+}
+
+impl ViewElementState {
+    /// Records what the view accessed in a new draw of it, registering it as a reader of
+    /// the entities it accessed for the first time and no longer of those it stopped
+    /// accessing.
+    fn replace_accessed_entities(&mut self, accessed_entities: FxHashSet<EntityId>) {
+        let mut readers = self.entity_readers.borrow_mut();
+        for entity in &self.accessed_entities {
+            if !accessed_entities.contains(entity) {
+                readers.remove(*entity, self.view_id);
+            }
+        }
+        for entity in &accessed_entities {
+            if !self.accessed_entities.contains(entity) {
+                readers.add(*entity, self.view_id);
+            }
+        }
+        self.accessed_entities = accessed_entities;
+    }
+
+    /// Adds what the view accessed in a later phase of the same draw.
+    fn extend_accessed_entities(&mut self, accessed_entities: FxHashSet<EntityId>) {
+        let mut readers = self.entity_readers.borrow_mut();
+        for entity in accessed_entities {
+            if self.accessed_entities.insert(entity) {
+                readers.add(entity, self.view_id);
+            }
+        }
+    }
+}
+
+impl Drop for ViewElementState {
+    fn drop(&mut self) {
+        // A state is dropped when the view stops being drawn there, or by a frame
+        // being cleared; neither happens while the readers are borrowed, but don't
+        // panic in a destructor if that ever changes: a stale reader only costs a
+        // redundant invalidation.
+        if let Ok(mut readers) = self.entity_readers.try_borrow_mut() {
+            for entity in &self.accessed_entities {
+                readers.remove(*entity, self.view_id);
+            }
+        }
+    }
+}
+
+/// For each entity, the cached views that read it during their last draw, so that
+/// notifying the entity draws them again even if they don't observe it.
+///
+/// A cached view is otherwise only drawn again when it or a view inside it is notified,
+/// so a view that reads a model without observing it would keep showing the model as it
+/// was. A view drawn by several cached elements is counted once per element.
+#[derive(Default)]
+pub(crate) struct EntityReaders {
+    readers: FxHashMap<EntityId, SmallVec<[(EntityId, u32); 2]>>,
+}
+
+impl EntityReaders {
+    fn add(&mut self, entity: EntityId, view: EntityId) {
+        if entity == view {
+            // Notifying the view itself already draws it again.
+            return;
+        }
+        let readers = self.readers.entry(entity).or_default();
+        if let Some((_, count)) = readers.iter_mut().find(|(reader, _)| *reader == view) {
+            *count += 1;
+        } else {
+            readers.push((view, 1));
+        }
+    }
+
+    fn remove(&mut self, entity: EntityId, view: EntityId) {
+        if entity == view {
+            return;
+        }
+        let Some(readers) = self.readers.get_mut(&entity) else {
+            return;
+        };
+        if let Some(index) = readers.iter().position(|(reader, _)| *reader == view) {
+            readers[index].1 -= 1;
+            if readers[index].1 == 0 {
+                readers.swap_remove(index);
+                if readers.is_empty() {
+                    self.readers.remove(&entity);
+                }
+            }
+        }
+    }
+
+    /// The cached views that read `entity` during their last draw.
+    pub(crate) fn readers_of(&self, entity: EntityId) -> impl Iterator<Item = EntityId> + '_ {
+        self.readers
+            .get(&entity)
+            .into_iter()
+            .flatten()
+            .map(|(reader, _)| *reader)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.readers.len()
+    }
 }
 
 struct ViewElementCacheKey {
@@ -541,14 +649,14 @@ fn prepaint_view(
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
-                if let Some(mut element_state) = element_state
-                    && element_state.cache_key.bounds == bounds
-                    && element_state.cache_key.content_mask == content_mask
-                    && element_state.cache_key.text_style == text_style
-                    && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
-                    && !window.dirty_views.contains(&entity_id)
-                    && !window.refreshing
-                {
+                let reusable = element_state.as_ref().is_some_and(|element_state| {
+                    element_state.cache_key.bounds == bounds
+                        && element_state.cache_key.content_mask == content_mask
+                        && element_state.cache_key.text_style == text_style
+                        && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                }) && !window.dirty_views.contains(&entity_id)
+                    && !window.refreshing;
+                if reusable && let Some(mut element_state) = element_state {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
                     cx.entities
@@ -571,20 +679,34 @@ fn prepaint_view(
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
 
-                (
-                    Some(element),
-                    ViewElementState {
-                        accessed_entities,
-                        prepaint_range: prepaint_start..prepaint_end,
-                        paint_range: PaintIndex::default()..PaintIndex::default(),
-                        cache_key: ViewElementCacheKey {
-                            bounds,
-                            content_mask,
-                            text_style,
-                            opacity,
-                        },
-                    },
-                )
+                let cache_key = ViewElementCacheKey {
+                    bounds,
+                    content_mask,
+                    text_style,
+                    opacity,
+                };
+                let element_state = match element_state {
+                    Some(mut element_state) => {
+                        element_state.replace_accessed_entities(accessed_entities);
+                        element_state.prepaint_range = prepaint_start..prepaint_end;
+                        element_state.paint_range = PaintIndex::default()..PaintIndex::default();
+                        element_state.cache_key = cache_key;
+                        element_state
+                    }
+                    None => {
+                        let mut element_state = ViewElementState {
+                            accessed_entities: FxHashSet::default(),
+                            view_id: entity_id,
+                            entity_readers: window.entity_readers.clone(),
+                            prepaint_range: prepaint_start..prepaint_end,
+                            paint_range: PaintIndex::default()..PaintIndex::default(),
+                            cache_key,
+                        };
+                        element_state.replace_accessed_entities(accessed_entities);
+                        element_state
+                    }
+                };
+                (Some(element), element_state)
             },
         )
     })
@@ -632,7 +754,7 @@ fn paint_view(
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
-                        element_state.accessed_entities.extend(accessed_entities);
+                        element_state.extend_accessed_entities(accessed_entities);
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
                     } else {
@@ -664,4 +786,214 @@ fn paint_component(
     window.with_id(ElementId::Name(name.into()), |window| {
         element.as_mut().unwrap().paint(window, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AnyView, AnyWindowHandle, AppContext as _, Context, Entity, Hsla, IntoElement,
+        ParentElement as _, Render, StyleRefinement, Styled as _, TestAppContext, Window, div, px,
+        rgb,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    /// A plain model, read by views that don't observe it.
+    struct Model {
+        color: u32,
+    }
+
+    /// Paints the model's color, reading the model without observing it.
+    struct Reader {
+        model: Entity<Model>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Reader {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size_full().bg(rgb(self.model.read(cx).color))
+        }
+    }
+
+    /// A cached view around another cached view, and nothing else.
+    struct Outer {
+        inner: Entity<Reader>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Outer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size_full().child(
+                self.inner
+                    .clone()
+                    .cached(StyleRefinement::default().size(px(50.))),
+            )
+        }
+    }
+
+    /// An uncached root around one cached view, `Outer` or `Reader`.
+    struct Root {
+        child: Option<AnyView>,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(
+                self.child
+                    .clone()
+                    .map(|child| child.cached(StyleRefinement::default().size(px(100.)))),
+            )
+        }
+    }
+
+    fn draw(window: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .expect("window should be open");
+    }
+
+    fn painted_colors(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<Hsla> {
+        cx.update_window(window, |_, window, _| {
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .map(|quad| quad.background.solid)
+                .collect()
+        })
+        .expect("window should be open")
+    }
+
+    /// A cached view that reads a model it doesn't observe is drawn again when the
+    /// model is notified, also when it is nested in another cached view.
+    #[gpui::test]
+    fn cached_view_rerenders_when_an_entity_it_reads_is_notified(cx: &mut TestAppContext) {
+        for nested in [false, true] {
+            let model = cx.new(|_| Model { color: 0xff0000 });
+            let reader_renders = Rc::new(Cell::new(0));
+            let reader = cx.new(|_| Reader {
+                model: model.clone(),
+                renders: reader_renders.clone(),
+            });
+            let child: AnyView = if nested {
+                cx.new(|_| Outer {
+                    inner: reader.clone(),
+                    renders: Rc::new(Cell::new(0)),
+                })
+                .into()
+            } else {
+                reader.clone().into()
+            };
+            let window: AnyWindowHandle = cx.add_window(|_, _| Root { child: Some(child) }).into();
+            draw(window, cx);
+            assert_eq!(reader_renders.get(), 1);
+            assert_eq!(painted_colors(window, cx), [Hsla::from(rgb(0xff0000))]);
+
+            model.update(cx, |model, cx| {
+                model.color = 0x00ff00;
+                cx.notify();
+            });
+            draw(window, cx);
+            assert_eq!(reader_renders.get(), 2, "nested: {nested}");
+            assert_eq!(
+                painted_colors(window, cx),
+                [Hsla::from(rgb(0x00ff00))],
+                "nested: {nested}"
+            );
+
+            // Notifying a model the view doesn't read leaves it cached.
+            let unread = cx.new(|_| Model { color: 0 });
+            unread.update(cx, |_, cx| cx.notify());
+            draw(window, cx);
+            assert_eq!(reader_renders.get(), 2, "nested: {nested}");
+        }
+    }
+
+    /// A cached view whose deferred element reads a model while it is drawn is drawn
+    /// again when the model is notified: the deferred element is drawn after the view,
+    /// outside of what the view's own draw read.
+    #[gpui::test]
+    fn cached_view_rerenders_when_its_deferred_element_reads_a_notified_entity(
+        cx: &mut TestAppContext,
+    ) {
+        struct Deferring {
+            model: Entity<Model>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Deferring {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let model = self.model.clone();
+                div().size_full().child(crate::deferred(
+                    crate::canvas(
+                        move |_, _, cx| model.read(cx).color,
+                        |bounds, color, window, _| {
+                            window.paint_quad(crate::fill(bounds, rgb(color)));
+                        },
+                    )
+                    .size(px(20.)),
+                ))
+            }
+        }
+
+        let model = cx.new(|_| Model { color: 0xff0000 });
+        let renders = Rc::new(Cell::new(0));
+        let deferring = cx.new(|_| Deferring {
+            model: model.clone(),
+            renders: renders.clone(),
+        });
+        let window: AnyWindowHandle = cx
+            .add_window(|_, _| Root {
+                child: Some(deferring.into()),
+            })
+            .into();
+        draw(window, cx);
+        assert_eq!(renders.get(), 1);
+        assert_eq!(painted_colors(window, cx), [Hsla::from(rgb(0xff0000))]);
+
+        model.update(cx, |model, cx| {
+            model.color = 0x00ff00;
+            cx.notify();
+        });
+        draw(window, cx);
+        assert_eq!(renders.get(), 2);
+        assert_eq!(painted_colors(window, cx), [Hsla::from(rgb(0x00ff00))]);
+    }
+
+    /// A cached view stops being a reader of what it read once it is no longer drawn,
+    /// so the readers don't grow with every view an application ever drew.
+    #[gpui::test]
+    fn cached_view_stops_reading_entities_when_no_longer_drawn(cx: &mut TestAppContext) {
+        let model = cx.new(|_| Model { color: 0xff0000 });
+        let reader = cx.new(|_| Reader {
+            model: model.clone(),
+            renders: Rc::new(Cell::new(0)),
+        });
+        let outer = cx.new(|_| Outer {
+            inner: reader,
+            renders: Rc::new(Cell::new(0)),
+        });
+        let window = cx.add_window(|_, _| Root {
+            child: Some(outer.into()),
+        });
+        draw(window.into(), cx);
+        let readers = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, _| {
+                window.entity_readers.borrow().len()
+            })
+            .expect("window should be open")
+        };
+        assert!(readers(cx) > 0);
+
+        window
+            .update(cx, |root, _, cx| {
+                root.child = None;
+                cx.notify();
+            })
+            .expect("window should be open");
+        draw(window.into(), cx);
+        assert_eq!(readers(cx), 0);
+    }
 }

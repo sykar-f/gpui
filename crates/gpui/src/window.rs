@@ -1763,6 +1763,8 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    /// The cached views that read each entity during their last draw.
+    pub(crate) entity_readers: Rc<RefCell<crate::view::EntityReaders>>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -3010,6 +3012,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            entity_readers: Rc::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -4641,8 +4644,24 @@ impl Window {
 
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
+        let entity_readers = self.entity_readers.clone();
+        let entity_readers = entity_readers.borrow();
         for entity in views.drain() {
             self.mark_view_dirty(entity);
+            // Cached views that read the entity without observing it would otherwise
+            // be reused showing it as it was.
+            for reader in entity_readers.readers_of(entity) {
+                self.mark_view_dirty(reader);
+            }
+            // What a deferred element reads is drawn after the view that deferred it, so
+            // that view isn't its reader: draw the view again to draw the element again.
+            for index in 0..self.rendered_frame.deferred_draws.len() {
+                let deferred_draw = &self.rendered_frame.deferred_draws[index];
+                if deferred_draw.accessed_entities.contains(&entity) {
+                    let view = deferred_draw.current_view;
+                    self.mark_view_dirty(view);
+                }
+            }
         }
         self.invalidator.replace_views(views);
     }
