@@ -618,7 +618,8 @@ impl Asset for ImageDecoder {
         let renderer = cx.svg_renderer();
         async move {
             if source.format == crate::ImageFormat::Svg {
-                // Keep the SVG as a vector: paint rasterizes it at the size it is drawn.
+                // Keep the SVG as a vector: paint rasterizes it at the size it is drawn, up to the
+                // window's pixels.
                 let svg = renderer.parse_svg(&source.bytes)?;
                 return Ok(Arc::new(RenderImage::from_svg(svg)));
             }
@@ -671,7 +672,8 @@ impl Asset for ImageAssetLoader {
                 }))?;
                 Ok(Arc::new(image))
             } else {
-                // Keep the SVG as a vector: paint rasterizes it at the size it is drawn.
+                // Keep the SVG as a vector: paint rasterizes it at the size it is drawn, up to the
+                // window's pixels.
                 let svg = svg_renderer.parse_svg(&bytes)?;
                 Ok(Arc::new(RenderImage::from_svg(svg)))
             }

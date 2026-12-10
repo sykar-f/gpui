@@ -58,7 +58,8 @@ enum ImageData {
     /// A still image that `img()` decoded, whose pixels are dropped once they are in an atlas
     /// and decoded again from what it was loaded from when an atlas needs them again.
     Decoded(DecodedImage),
-    /// An SVG that `img()` loaded, kept parsed and rasterized at the size each paint needs.
+    /// An SVG that `img()` loaded, kept parsed and rasterized at the size each paint needs, up
+    /// to the window's pixels.
     Vector(VectorImage),
 }
 
@@ -160,7 +161,8 @@ impl RenderImage {
         })
     }
 
-    /// An image that keeps `svg` as a vector and rasterizes it at the size it is painted.
+    /// An image that keeps `svg` as a vector and rasterizes it at the size it is painted, up to
+    /// the window's pixels.
     pub(crate) fn from_svg(svg: ParsedSvg) -> Self {
         let size = svg.raster_size(SvgSize::ScaleFactor(SMOOTH_SVG_SCALE_FACTOR));
         Self {
@@ -270,12 +272,28 @@ impl RenderImage {
     /// The atlas tile to paint `frame_index` with when the image covers `painted_size` device
     /// pixels. A vector image gets a raster of its own for each scale step it is painted at;
     /// any other image has one tile per frame, whatever its painted size.
-    pub(crate) fn raster(&self, frame_index: usize, painted_size: Size<f32>) -> ImageRaster {
+    ///
+    /// A vector image's raster has at most `max_raster_pixels` pixels, or the pixels of a
+    /// raster at [`SMOOTH_SVG_SCALE_FACTOR`] times its own size if that is more; the GPU
+    /// scales it up when it is painted larger.
+    pub(crate) fn raster(
+        &self,
+        frame_index: usize,
+        painted_size: Size<f32>,
+        max_raster_pixels: f32,
+    ) -> ImageRaster {
         match &self.data {
             ImageData::Vector(vector) => {
                 let intrinsic = vector.svg.intrinsic_size();
                 let scale = (painted_size.width / intrinsic.width)
                     .max(painted_size.height / intrinsic.height);
+                // The largest step whose raster has at most `max_raster_pixels`, but never
+                // below the size the SVG was rasterized at when it was kept as pixels.
+                let max_pixels_scale = (max_raster_pixels / (intrinsic.width * intrinsic.height))
+                    .sqrt()
+                    .max(SMOOTH_SVG_SCALE_FACTOR);
+                let max_pixels_step =
+                    (max_pixels_scale.log2() * VECTOR_RASTER_STEPS_PER_OCTAVE).floor();
                 // The largest step whose raster is still within the rasterizer's size limit,
                 // so steps past it don't make copies of the same capped raster.
                 let max_step = ((MAX_SVG_RASTER_SIZE / intrinsic.width.max(intrinsic.height))
@@ -292,7 +310,7 @@ impl RenderImage {
                 } else {
                     0.
                 };
-                let step = step.max(min_step).min(max_step);
+                let step = step.min(max_pixels_step).max(min_step).min(max_step);
                 let step = (step as i32).clamp(VECTOR_RASTER_MIN_STEP, VECTOR_RASTER_MAX_STEP);
                 let scale = (step as f32 / VECTOR_RASTER_STEPS_PER_OCTAVE).exp2();
                 ImageRaster {

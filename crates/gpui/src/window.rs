@@ -6846,12 +6846,19 @@ impl Window {
         }
 
         let scale_factor = self.scale_factor();
+        // No more of an image can be seen at once than the window shows, so a vector image
+        // painted larger than the window is rasterized with the window's pixels and scaled
+        // up, rather than at its painted size (up to 8192 pixels a side) on the foreground at
+        // each step of a zoom.
+        let window_pixels = (self.viewport_size.width.0 * scale_factor)
+            * (self.viewport_size.height.0 * scale_factor);
         let raster = data.raster(
             frame_index,
             size(
                 image_bounds.size.width.0 * scale_factor,
                 image_bounds.size.height.0 * scale_factor,
             ),
+            window_pixels,
         );
         let params = raster.params;
         let frame_size = raster.size;
@@ -13733,6 +13740,56 @@ mod tests {
         let tiles = draw_image_tile_sizes(cx);
         assert_eq!(tiles.len(), 1);
         assert!(is_raster_for(tiles[0], 160. * scale_factor), "{tiles:?}");
+    }
+
+    /// Paints an `img()` of `source`, `side` pixels square, in a 50-pixel box that clips it,
+    /// as an image viewer zoomed far into a picture does.
+    struct ZoomedImgView {
+        source: crate::ImageSource,
+        side: Pixels,
+    }
+
+    impl Render for ZoomedImgView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size(px(50.))
+                .overflow_hidden()
+                .child(crate::img(self.source.clone()).size(self.side).flex_none())
+        }
+    }
+
+    #[gpui::test]
+    fn test_svg_image_painted_past_the_window_is_rasterized_at_most_at_window_size(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| ZoomedImgView {
+            source: svg_test_image(100).into(),
+            side: px(10.),
+        });
+        let (scale_factor, viewport) =
+            cx.update(|window, _| (window.scale_factor(), window.viewport_size()));
+        let window_pixels = (viewport.width.0 * scale_factor) * (viewport.height.0 * scale_factor);
+        // Five times the window's larger side: 25 times more pixels than the window has.
+        let side = 5. * viewport.width.0.max(viewport.height.0);
+        view.update(cx, |view, cx| {
+            view.side = px(side);
+            cx.notify();
+        });
+
+        let tiles = draw_image_tile_sizes(cx);
+        assert_eq!(tiles.len(), 1, "the zoomed image is still drawn");
+        let raster_pixels = tiles[0].width.0 as f32 * tiles[0].height.0 as f32;
+        assert!(
+            raster_pixels <= window_pixels,
+            "an SVG painted at {side}px in a {viewport:?} window was rasterized at {:?}",
+            tiles[0]
+        );
+        // Nor more than a scale step short of the window's pixels, so it is sharp wherever
+        // it is no larger than the window.
+        assert!(
+            raster_pixels >= 0.99 * window_pixels / 2f32.powf(2. / 8.),
+            "{tiles:?}"
+        );
     }
 
     fn png_test_image(side: u32, color: [u8; 4]) -> Arc<crate::Image> {
