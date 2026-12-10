@@ -1,3 +1,4 @@
+use crate::shrink::ShrinkPolicy;
 use crate::{Bounds, ScaledPixels, scene::PrimitiveKind};
 use std::cmp::{self, Ordering};
 
@@ -99,6 +100,7 @@ struct PageTree {
     root_bounds: NodeBounds,
     /// The greatest key in this tree, valid when `root` is set.
     root_max_key: Key,
+    shrink: [ShrinkPolicy; 2],
 }
 
 /// The ordering of a bounds in the high bits, then its kind, which orders the
@@ -595,8 +597,9 @@ struct Split {
 
 impl PageTree {
     fn clear(&mut self) {
-        self.leaf_pages.clear();
-        self.internal_pages.clear();
+        let [leaf_pages, internal_pages] = &mut self.shrink;
+        leaf_pages.clear_vec(&mut self.leaf_pages);
+        internal_pages.clear_vec(&mut self.internal_pages);
         self.root = None;
     }
 

@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::shrink::{ShrinkPolicy, min_capacity};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
@@ -235,6 +236,7 @@ pub struct Scene {
     animations: Vec<SpriteAnimation>,
     sort_scratch: SortScratch,
     contents_id: Option<SceneContentsId>,
+    shrink: [ShrinkPolicy; 15],
 }
 
 /// Identifies the primitives of a scene that a window finished drawing, so a
@@ -304,22 +306,47 @@ impl Scene {
 
     pub fn clear(&mut self) {
         self.contents_id = None;
-        self.paint_operations.clear();
-        self.painted_paths.clear();
-        self.painted_surfaces.clear();
+        // Each buffer gives back what a spike made it grow, once the scenes after it have
+        // stayed small for long enough.
+        let [
+            paint_operations,
+            painted_paths,
+            painted_surfaces,
+            layers,
+            paths,
+            shadows,
+            quads,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            surfaces,
+            native_views,
+            animations,
+            layer_stack,
+        ] = &mut self.shrink;
+        paint_operations.clear_vec(&mut self.paint_operations);
+        painted_paths.clear_vec(&mut self.painted_paths);
+        painted_surfaces.clear_vec(&mut self.painted_surfaces);
         self.primitive_bounds.clear();
-        self.layer_stack.clear();
+        layer_stack.clear_vec(&mut self.layer_stack);
+        let used_layers = self.layers.len();
         self.layers.clear();
-        self.paths.clear();
-        self.shadows.clear();
-        self.quads.clear();
-        self.underlines.clear();
-        self.monochrome_sprites.clear();
-        self.subpixel_sprites.clear();
-        self.polychrome_sprites.clear();
-        self.surfaces.clear();
-        self.native_views.clear();
-        self.animations.clear();
+        if let Some(target) =
+            layers.record(used_layers, self.layers.capacity(), min_capacity::<Layer>())
+        {
+            self.layers.shrink_to(target);
+        }
+        paths.clear_vec(&mut self.paths);
+        shadows.clear_vec(&mut self.shadows);
+        quads.clear_vec(&mut self.quads);
+        underlines.clear_vec(&mut self.underlines);
+        monochrome_sprites.clear_vec(&mut self.monochrome_sprites);
+        subpixel_sprites.clear_vec(&mut self.subpixel_sprites);
+        polychrome_sprites.clear_vec(&mut self.polychrome_sprites);
+        surfaces.clear_vec(&mut self.surfaces);
+        native_views.clear_vec(&mut self.native_views);
+        animations.clear_vec(&mut self.animations);
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The

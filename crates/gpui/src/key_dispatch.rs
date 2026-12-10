@@ -49,6 +49,7 @@
 //!
 //!  KeyBinding::new("cmd-k left", pane::SplitLeft, Some("Pane"))
 
+use crate::shrink::ShrinkPolicy;
 use crate::{
     Action, ActionRegistry, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext, Keymap,
     Keystroke, ModifiersChangedEvent, Window,
@@ -73,6 +74,7 @@ pub(crate) struct DispatchTree {
     pub(crate) context_stack: Vec<KeyContext>,
     view_stack: Vec<EntityId>,
     nodes: Vec<DispatchNode>,
+    shrink_nodes: ShrinkPolicy,
     focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
     view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
     keymap: Rc<RefCell<Keymap>>,
@@ -151,6 +153,7 @@ impl DispatchTree {
             context_stack: Vec::new(),
             view_stack: Vec::new(),
             nodes: Vec::new(),
+            shrink_nodes: ShrinkPolicy::default(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
             keymap,
@@ -199,7 +202,7 @@ impl DispatchTree {
         self.node_stack.clear();
         self.context_stack.clear();
         self.view_stack.clear();
-        self.nodes.clear();
+        self.shrink_nodes.clear_vec(&mut self.nodes);
         self.focusable_node_ids.clear();
         self.view_node_ids.clear();
     }

@@ -32,6 +32,7 @@ use crate::{
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
+use crate::shrink::{ShrinkPolicy, min_capacity};
 use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
 use futures::channel::oneshot;
@@ -1242,6 +1243,7 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    shrink: [ShrinkPolicy; 11],
 }
 
 #[derive(Clone, Default)]
@@ -1469,24 +1471,48 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            shrink: Default::default(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        // Each buffer gives back what a spike made it grow, once the frames after it have
+        // stayed small for long enough.
+        let [
+            element_states,
+            accessed_element_states,
+            mouse_listeners,
+            mouse_listener_types,
+            input_handlers,
+            tooltip_requests,
+            cursor_styles,
+            painted_images,
+            hitboxes,
+            hitbox_hit_bounds,
+            deferred_draws,
+        ] = &mut self.shrink;
+        let used_element_states = self.element_states.len();
         self.element_states.clear();
-        self.accessed_element_states.clear();
-        self.mouse_listeners.clear();
-        self.mouse_listener_types.clear();
+        if let Some(target) = element_states.record(
+            used_element_states,
+            self.element_states.capacity(),
+            min_capacity::<((GlobalElementId, TypeId), ElementStateBox)>(),
+        ) {
+            self.element_states.shrink_to(target);
+        }
+        accessed_element_states.clear_vec(&mut self.accessed_element_states);
+        mouse_listeners.clear_vec(&mut self.mouse_listeners);
+        mouse_listener_types.clear_vec(&mut self.mouse_listener_types);
         self.dispatch_tree.clear();
         self.scene.clear();
-        self.input_handlers.clear();
-        self.tooltip_requests.clear();
-        self.cursor_styles.clear();
-        self.painted_images.clear();
-        self.hitboxes.clear();
-        self.hitbox_hit_bounds.clear();
+        input_handlers.clear_vec(&mut self.input_handlers);
+        tooltip_requests.clear_vec(&mut self.tooltip_requests);
+        cursor_styles.clear_vec(&mut self.cursor_styles);
+        painted_images.clear_vec(&mut self.painted_images);
+        hitboxes.clear_vec(&mut self.hitboxes);
+        hitbox_hit_bounds.clear_vec(&mut self.hitbox_hit_bounds);
         self.window_control_hitboxes.clear();
-        self.deferred_draws.clear();
+        deferred_draws.clear_vec(&mut self.deferred_draws);
         self.tab_stops.clear();
         self.focus = None;
 
@@ -13852,6 +13878,76 @@ mod tests {
             cx.update(|window, _| window.layout_node_high_water()),
             settled_nodes
         );
+    }
+
+    struct TinyRowsView {
+        rows: Rc<Cell<usize>>,
+    }
+
+    impl Render for TinyRowsView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            // Cells small enough that all of them fit in the window, so all are painted.
+            div()
+                .size_full()
+                .flex()
+                .flex_wrap()
+                .children((0..self.rows.get()).map(|row| {
+                    div()
+                        .id(row)
+                        .size(px(2.))
+                        .bg(hsla(0., 0., 0.5, 1.))
+                        .on_click(|_, _, _| {})
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn test_scene_and_frame_buffers_shrink_after_a_spike(cx: &mut TestAppContext) {
+        let rows = Rc::new(Cell::new(5));
+        let (_, cx) = cx.add_window_view(|_, _| TinyRowsView { rows: rows.clone() });
+        let draw = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let frame = &window.rendered_frame;
+                (
+                    frame.scene.quads.len(),
+                    frame.scene.quads.capacity() + window.next_frame.scene.quads.capacity(),
+                    frame.hitboxes.capacity() + window.next_frame.hitboxes.capacity(),
+                    frame.scene.paint_operations.capacity()
+                        + window.next_frame.scene.paint_operations.capacity(),
+                )
+            })
+        };
+        let (steady_quads, ..) = draw(cx);
+        assert_eq!(steady_quads, 5);
+
+        rows.set(10_000);
+        draw(cx);
+        let (spike_quads, spike_quad_capacity, spike_hitbox_capacity, spike_operations) = draw(cx);
+        assert_eq!(spike_quads, 10_000);
+
+        rows.set(5);
+        // Each of the two frames clears every other frame.
+        for _ in 0..2 * crate::shrink::SHRINK_AFTER_USES + 2 {
+            draw(cx);
+        }
+        let (quads, quad_capacity, hitbox_capacity, operations) = draw(cx);
+        assert_eq!(quads, 5);
+        assert!(quad_capacity < spike_quad_capacity / 4, "{quad_capacity}");
+        assert!(
+            hitbox_capacity < spike_hitbox_capacity / 4,
+            "{hitbox_capacity}"
+        );
+        assert!(operations < spike_operations / 4, "{operations}");
+
+        // From there on, the small UI keeps its buffers.
+        for _ in 0..2 * crate::shrink::SHRINK_AFTER_USES {
+            assert_eq!(
+                draw(cx),
+                (quads, quad_capacity, hitbox_capacity, operations)
+            );
+        }
     }
 
     #[gpui::test]
