@@ -915,8 +915,8 @@ fn paint_component(
 mod tests {
     use crate::{
         AnyView, AnyWindowHandle, AppContext as _, Context, Entity, Hsla, InteractiveElement as _,
-        IntoElement, ParentElement as _, Render, StyleRefinement, Styled as _, TestAppContext,
-        Window, div, px, rgb,
+        IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, StyleRefinement,
+        Styled as _, TestAppContext, Window, div, px, rgb,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -1513,5 +1513,199 @@ mod tests {
             // Pressing refreshes the window, which draws every view again.
             draw(window, cx);
         }
+    }
+
+    fn dispatch(window: AnyWindowHandle, event: crate::PlatformInput, cx: &mut TestAppContext) {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(event, cx);
+        })
+        .expect("window should be open");
+    }
+
+    fn mouse_move(
+        x: f32,
+        y: f32,
+        pressed_button: Option<crate::MouseButton>,
+    ) -> crate::PlatformInput {
+        crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
+            position: crate::point(px(x), px(y)),
+            pressed_button,
+            modifiers: crate::Modifiers::default(),
+        })
+    }
+
+    /// How many frames the window drew, and whether it will draw another.
+    fn frames(window: AnyWindowHandle, cx: &mut TestAppContext) -> (u64, bool) {
+        cx.update_window(window, |_, window, _| {
+            (window.rendered_frame_index, window.invalidator.is_dirty())
+        })
+        .expect("window should be open")
+    }
+
+    /// Whether the window drew a frame since `before`, or will draw one.
+    fn has_new_frame(
+        window: AnyWindowHandle,
+        before: (u64, bool),
+        cx: &mut TestAppContext,
+    ) -> bool {
+        let (drawn, dirty) = frames(window, cx);
+        dirty || drawn > before.0
+    }
+
+    /// Opens a window stacking `views` as cached views next to a cached `Reader`, and
+    /// returns how often the reader rendered.
+    fn open_window_with_reader(
+        mut views: Vec<AnyView>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Rc<Cell<usize>>) {
+        let model = cx.new(|_| Model { color: 0xff0000 });
+        let renders = Rc::new(Cell::new(0));
+        let reader = cx.new(|_| Reader {
+            model,
+            renders: renders.clone(),
+        });
+        views.insert(1, reader.into());
+        let window = cx.add_window(|_, _| Column { children: views });
+        (window.into(), renders)
+    }
+
+    /// Moving an active drag redraws the window without drawing cached views again,
+    /// except when the drag starts or ends, or moves onto other hitboxes, where hover
+    /// and drag-over styles change.
+    #[gpui::test]
+    fn dragging_reuses_cached_views_until_the_pointer_moves_onto_other_hitboxes(
+        cx: &mut TestAppContext,
+    ) {
+        struct Dragged;
+
+        struct DragPreview;
+
+        impl Render for DragPreview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(10.)).bg(rgb(0x00ffff))
+            }
+        }
+
+        struct Draggable;
+
+        impl Render for Draggable {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("draggable")
+                    .size_full()
+                    .bg(rgb(0x808080))
+                    .on_drag(Dragged, |_, _, _, cx| cx.new(|_| DragPreview))
+            }
+        }
+
+        struct DropTarget;
+
+        impl Render for DropTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("drop-target")
+                    .size_full()
+                    .bg(rgb(0x404040))
+                    .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(0xffff00)))
+            }
+        }
+
+        let draggable: AnyView = cx.new(|_| Draggable).into();
+        let drop_target: AnyView = cx.new(|_| DropTarget).into();
+        let (window, reader_renders) = open_window_with_reader(vec![draggable, drop_target], cx);
+        draw(window, cx);
+        let drawn = reader_renders.get();
+        let preview_origin = |cx: &mut TestAppContext| {
+            painted_quads(window, cx)
+                .into_iter()
+                .find(|(color, _)| *color == Hsla::from(rgb(0x00ffff)))
+                .map(|(_, bounds)| bounds.origin)
+        };
+        let painted = |color: u32, cx: &mut TestAppContext| {
+            painted_colors(window, cx).contains(&Hsla::from(rgb(color)))
+        };
+
+        dispatch(window, mouse_move(10., 10., None), cx);
+        dispatch(
+            window,
+            crate::PlatformInput::MouseDown(crate::MouseDownEvent {
+                button: crate::MouseButton::Left,
+                position: crate::point(px(10.), px(10.)),
+                modifiers: crate::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        draw(window, cx);
+        let drawn = drawn.max(reader_renders.get());
+        // Starting the drag draws every view again.
+        dispatch(
+            window,
+            mouse_move(20., 20., Some(crate::MouseButton::Left)),
+            cx,
+        );
+        assert!(cx.update(|cx| cx.has_active_drag()));
+        draw(window, cx);
+        assert_eq!(reader_renders.get(), drawn + 1);
+        let first_origin = preview_origin(cx).expect("the drag preview is drawn");
+
+        // Moving within the same hitboxes moves the preview and reuses the views.
+        for step in 0..3 {
+            let before = frames(window, cx);
+            dispatch(
+                window,
+                mouse_move(30. + step as f32, 30., Some(crate::MouseButton::Left)),
+                cx,
+            );
+            assert!(has_new_frame(window, before, cx), "step {step}");
+            draw(window, cx);
+            assert_eq!(reader_renders.get(), drawn + 1, "step {step}");
+        }
+        assert_ne!(preview_origin(cx), Some(first_origin));
+
+        // Moving onto the drop target draws its drag-over style.
+        dispatch(
+            window,
+            mouse_move(30., 250., Some(crate::MouseButton::Left)),
+            cx,
+        );
+        draw(window, cx);
+        assert!(painted(0xffff00, cx));
+        let drawn = reader_renders.get();
+        dispatch(
+            window,
+            mouse_move(35., 260., Some(crate::MouseButton::Left)),
+            cx,
+        );
+        draw(window, cx);
+        assert_eq!(reader_renders.get(), drawn);
+        assert!(painted(0xffff00, cx));
+
+        // Moving off it again clears the style.
+        dispatch(
+            window,
+            mouse_move(30., 150., Some(crate::MouseButton::Left)),
+            cx,
+        );
+        draw(window, cx);
+        assert!(!painted(0xffff00, cx));
+
+        // Dropping ends the drag and draws every view again.
+        let drawn = reader_renders.get();
+        dispatch(
+            window,
+            crate::PlatformInput::MouseUp(crate::MouseUpEvent {
+                button: crate::MouseButton::Left,
+                position: crate::point(px(30.), px(150.)),
+                modifiers: crate::Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        assert!(!cx.update(|cx| cx.has_active_drag()));
+        draw(window, cx);
+        assert_eq!(reader_renders.get(), drawn + 1);
+        assert_eq!(preview_origin(cx), None);
     }
 }

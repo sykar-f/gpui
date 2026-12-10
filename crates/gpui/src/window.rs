@@ -1932,6 +1932,8 @@ pub struct Window {
     /// and `next_frame` the one after. Cached views record which frame their recorded
     /// ranges index.
     pub(crate) rendered_frame_index: u64,
+    /// The bounds of the hitboxes under the pointer when an active drag last moved.
+    drag_hover: SmallVec<[Bounds<Pixels>; 8]>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -3181,6 +3183,7 @@ impl Window {
             dirty_views: FxHashSet::default(),
             entity_readers: Rc::default(),
             rendered_frame_index: 0,
+            drag_hover: SmallVec::new(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -3445,6 +3448,28 @@ impl Window {
     /// Obtain a handle to the window that belongs to this context.
     pub fn window_handle(&self) -> AnyWindowHandle {
         self.handle
+    }
+
+    /// Schedules a frame without drawing any view again: cached views are reused, as
+    /// for a frame that only moves what is drawn at the window root.
+    pub(crate) fn request_redraw(&mut self) {
+        if self.invalidator.not_drawing() {
+            self.invalidator.set_dirty(true);
+        }
+    }
+
+    /// The bounds of the hitboxes under the pointer in the rendered frame, topmost
+    /// first. Unlike their ids, which are new each time an element is drawn, these only
+    /// change when the pointer moves onto other elements or they move.
+    fn hovered_hitbox_bounds(&self) -> SmallVec<[Bounds<Pixels>; 8]> {
+        let ids = &self.mouse_hit_test.ids;
+        self.rendered_frame
+            .hitboxes
+            .iter()
+            .rev()
+            .filter(|hitbox| ids.contains(&hitbox.id))
+            .map(|hitbox| hitbox.bounds)
+            .collect()
     }
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
@@ -7830,6 +7855,7 @@ impl Window {
             return;
         }
 
+        let had_active_drag = cx.has_active_drag();
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
         let mouse_listener_types = mem::take(&mut self.rendered_frame.mouse_listener_types);
         // A listener only handles the event type it was registered for, so the others are
@@ -7870,9 +7896,17 @@ impl Window {
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
-                // If this was a mouse move event, redraw the window so that the
-                // active drag can follow the mouse cursor.
-                self.refresh();
+                // Redraw the window so that the active drag follows the mouse cursor. It
+                // is drawn at the window root, so cached views can be reused, unless the
+                // drag just started, which turns hover styles off, or the pointer moved
+                // onto other hitboxes, which changes drag-over styles.
+                let drag_hover = self.hovered_hitbox_bounds();
+                if !had_active_drag || drag_hover != self.drag_hover {
+                    self.drag_hover = drag_hover;
+                    self.refresh();
+                } else {
+                    self.request_redraw();
+                }
             } else if event.is::<MouseUpEvent>() {
                 // If this was a mouse up event, cancel the active drag and redraw
                 // the window.
