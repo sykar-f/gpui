@@ -3313,33 +3313,38 @@ impl Interactivity {
                         // An element without a dispatch node of its own puts this listener on
                         // its nearest ancestor's node, which is on the dispatch path whenever
                         // its own would be. The listener only refreshes the window, so firing
-                        // in those extra cases is harmless.
+                        // in those extra cases is harmless. Without any node above it, as for
+                        // a root drawn without a view, the label doesn't follow the modifier.
                         let dispatch_tree = &mut window.next_frame.dispatch_tree;
-                        let previous = dispatch_tree.enter_element(true);
-                        window.on_key_event({
-                            move |e: &crate::ModifiersChangedEvent, _phase, window, cx| {
-                                if e.modifiers.secondary(cx) != secondary_held
-                                    && text_bounds.contains(&window.mouse_position())
-                                {
-                                    window.refresh();
-                                }
-                            }
-                        });
-                        window.next_frame.dispatch_tree.exit_element(previous);
-
-                        let was_hovered = hitbox.is_hovered(window);
-                        let current_view = window.current_view();
-                        window.on_mouse_event({
-                            let hitbox = hitbox.clone();
-                            move |_: &MouseMoveEvent, phase, window, cx| {
-                                if phase == DispatchPhase::Capture {
-                                    let hovered = hitbox.is_hovered(window);
-                                    if hovered != was_hovered {
-                                        cx.notify(current_view)
+                        if dispatch_tree.active_node_id().is_some() {
+                            let previous = dispatch_tree.enter_element(true);
+                            window.on_key_event({
+                                move |e: &crate::ModifiersChangedEvent, _phase, window, cx| {
+                                    if e.modifiers.secondary(cx) != secondary_held
+                                        && text_bounds.contains(&window.mouse_position())
+                                    {
+                                        window.refresh();
                                     }
                                 }
-                            }
-                        });
+                            });
+                            window.next_frame.dispatch_tree.exit_element(previous);
+                        }
+
+                        // Nor, without a view to draw again, does it follow the hover.
+                        if let Some(current_view) = window.rendered_entity_stack.last().copied() {
+                            let was_hovered = hitbox.is_hovered(window);
+                            window.on_mouse_event({
+                                let hitbox = hitbox.clone();
+                                move |_: &MouseMoveEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        let hovered = hitbox.is_hovered(window);
+                                        if hovered != was_hovered {
+                                            cx.notify(current_view)
+                                        }
+                                    }
+                                }
+                            });
+                        }
 
                         window.on_mouse_event({
                             let hitbox = hitbox.clone();
@@ -7373,5 +7378,29 @@ mod tests {
         assert_eq!(draw_and_get_quad_colors(cx, window), [crate::blue()]);
         move_mouse(cx, point(px(10.), px(10.)));
         assert_eq!(draw_and_get_quad_colors(cx, window), [crate::red()]);
+    }
+
+    /// Hovering a `.debug()` div's label with the secondary modifier held, which makes the
+    /// label listen for that modifier, works when no element around the div has a dispatch
+    /// node, as when a test draws the div itself as the root.
+    #[gpui::test]
+    fn debug_label_of_a_root_without_dispatch_node_can_be_hovered(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let modifiers = crate::Modifiers::secondary_key(cx);
+            window.dispatch_event(
+                crate::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(2.), px(2.)),
+                    pressed_button: None,
+                    modifiers,
+                }),
+                cx,
+            );
+            // The div's hitbox is the next one: hold it as if the pointer were on it.
+            window.capture_pointer(window.next_hitbox_id());
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div().id("debugged").size_full().occlude().debug()
+        });
     }
 }
