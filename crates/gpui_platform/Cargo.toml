@@ -45,6 +45,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "idle_frame"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "focus_cleanup"
 harness = false
 required-features = ["bench-support"]

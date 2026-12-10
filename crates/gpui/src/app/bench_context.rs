@@ -1366,6 +1366,26 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
         platform_window.simulate_resize(size);
     }
 
+    /// Delivers one frame request to the window through its frame callback, as the
+    /// platform's display link or frame timer does on each tick: the window draws if it
+    /// is dirty and otherwise only checks whether it has anything to do.
+    ///
+    /// Must not be called from inside [`Self::update`]: the callback updates the window.
+    pub fn simulate_frame_request(&mut self) {
+        let platform_window = {
+            let mut app = self.cx.app.borrow_mut();
+            app.windows
+                .get_mut(self.window.window_id())
+                .and_then(|window| window.as_deref_mut())
+                .expect("benchmark window was unexpectedly closed")
+                .platform_window
+                .as_test()
+                .expect("benchmark platform window")
+                .clone()
+        };
+        platform_window.simulate_frame_request(crate::RequestFrameOptions::default());
+    }
+
     /// Measures unpaced window-level updates and rendering, for operations such as
     /// [`Self::simulate_resize`] that must run outside [`Self::update`].
     pub fn bench_window(&mut self, mut update: impl FnMut(&mut Self)) {
