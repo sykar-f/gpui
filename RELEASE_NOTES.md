@@ -67,6 +67,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: The line glyph cache keeps a line's entry in place between frames instead of moving it between two maps.
 - gpui: Clipping a primitive tests for the unit transformation inline instead of through a call for every primitive.
 - gpui: A `div` whose style is computed once per frame pushes its text style by index in prepaint and paint instead of cloning it in every phase.
+- gpui: `canvas` no longer carries its `Style` through its draw phases: `<Canvas<T> as Element>::RequestLayoutState` is now `()`.
 
 ### Fixed
 
