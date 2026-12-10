@@ -44,11 +44,11 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui: `BenchWindowContext::simulate_presentation_request` asks a benchmark window to present its last frame again, as the platform does when the window is exposed, so benchmarks can measure frames that present without drawing.
-- gpui: `Scene::contents_id` identifies the primitives of a scene a window finished drawing, so a renderer asked to draw the same scene again can reuse what it uploaded for it. Scenes built outside a window have none.
+- gpui: `Scene::contents_id` identifies the primitives of a scene a window finished drawing, so a renderer asked to draw the same scene again can reuse what it uploaded for it. Scenes built outside a window have none. The id doesn't cover the sprites listed by `Scene::animated_sprites`, which the window moves before each present.
 
 ### Changed
 
-- gpui_platform_apple: A window that presents its last frame again without drawing, as on an expose or for a second after fast input, no longer writes the frame's primitives into a GPU buffer again: the Metal renderer keeps the instance buffer of the last scene each window drew, at most one buffer per window, until the window draws a different scene.
+- gpui_platform_apple: A window that presents its last frame again without drawing, as on an expose, for a second after fast input, or while an SVG turns with a timed transformation, no longer writes the frame's primitives into a GPU buffer again: the Metal renderer keeps the instance buffer of the last scene each window drew, at most one buffer per window, until the window draws a different scene.
 - gpui_platform_linux: No longer depends on `smol`, and `gpui`'s `hot-reload` feature uses `async-io` directly instead of `smol`. The Linux sleep and wake listener now runs on GPUI's background executor instead of smol's global executor. ([#297](https://github.com/zed-industries/gpui/pull/297))
 - gpui: Replaying a cached view copies its text a layer at a time instead of a glyph at a time, so frames that reuse views cost less CPU.
 - gpui: Vector paths outside the content mask are no longer binned, and the tiles of binned paths are reused for two frames.

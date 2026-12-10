@@ -2,8 +2,8 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, SceneContentsId, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, SceneContentsId, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -33,6 +33,7 @@ use objc2_metal::{
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
@@ -354,6 +355,9 @@ pub struct MetalRenderer {
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     /// What the last frame wrote, if its scene can be recognized when it is drawn again.
     retained_instances: Option<RetainedInstances>,
+    /// How many scenes' instances were written, rather than reused.
+    #[cfg(test)]
+    instance_writes: usize,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     /// Offscreen render target reused across `render_scene` calls when
@@ -506,6 +510,8 @@ impl MetalRenderer {
             depth_texture: None,
             instance_buffer_pool,
             retained_instances: None,
+            #[cfg(test)]
+            instance_writes: 0,
             sprite_atlas,
             core_video_texture_cache,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -652,7 +658,8 @@ impl MetalRenderer {
     /// the pool.
     ///
     /// Everything the instances hold comes from the scene's primitive lists, which a contents
-    /// id pins: the viewport size, the depth scale, atlas textures and surface textures are
+    /// id pins except for the animated sprites, which are drawn from the scene itself (see
+    /// [`Self::draw_monochrome_sprites`]): the viewport size, the depth scale, atlas textures and surface textures are
     /// bound while encoding, so drawing the same scene into a resized drawable, after the
     /// atlas replaced a texture, or with new surface frames reuses them unchanged.
     fn instances_for(
@@ -691,6 +698,10 @@ impl MetalRenderer {
             )
         })?;
         let (buffer, frame_bytes) = writer.finish();
+        #[cfg(test)]
+        {
+            self.instance_writes += 1;
+        }
         let buffer = Arc::new(PooledBuffer {
             buffer: Some(buffer),
             pool: self.instance_buffer_pool.clone(),
@@ -892,6 +903,8 @@ impl MetalRenderer {
 
         self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
         command_encoder.setDepthStencilState(Some(&self.pipelines.depth_test));
+        let mut animated_sprites: SmallVec<[usize; 4]> = scene.animated_sprites().collect();
+        animated_sprites.sort_unstable();
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -940,6 +953,8 @@ impl MetalRenderer {
                     .draw_monochrome_sprites(
                         texture_id,
                         range,
+                        &scene.monochrome_sprites,
+                        &animated_sprites,
                         instance_bindings,
                         &command_encoder,
                     ),
@@ -1223,10 +1238,16 @@ impl MetalRenderer {
         }
     }
 
+    /// Draws `sprites` from the instance buffer, except the animated ones among them, which
+    /// are drawn from `scene_sprites` one at a time: the window moves them before every
+    /// present, so the instances written for the scene may hold an earlier pose. Splitting the
+    /// draw keeps the batch's order, which is all that orders sprites within it.
     fn draw_monochrome_sprites(
         &self,
         texture_id: AtlasTextureId,
         sprites: Range<usize>,
+        scene_sprites: &[MonochromeSprite],
+        animated_sprites: &[usize],
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
@@ -1264,14 +1285,55 @@ impl MetalRenderer {
                 Some(&texture),
                 SpriteInputIndex::AtlasTexture as usize,
             );
-            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                sprites.len(),
-                sprites.start,
-            );
         }
+
+        let draw = |instances: Range<usize>| {
+            if instances.is_empty() {
+                return;
+            }
+            // SAFETY: The range lies within the scene's sprites, which the bound instances
+            // or bytes hold at the same indices.
+            unsafe {
+                command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    instances.len(),
+                    instances.start,
+                );
+            }
+        };
+        let first_animated = animated_sprites.partition_point(|index| *index < sprites.start);
+        let mut start = sprites.start;
+        for &index in animated_sprites[first_animated..]
+            .iter()
+            .take_while(|index| **index < sprites.end)
+        {
+            draw(start..index);
+            let Some(sprite) = scene_sprites.get(index) else {
+                continue;
+            };
+            // SAFETY: Metal copies the sprite, which matches the shader's layout, and binds it
+            // as instance 0 of the slot, which the instance buffer then takes back.
+            unsafe {
+                command_encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(sprite).cast(),
+                    mem::size_of_val(sprite),
+                    SpriteInputIndex::Sprites as usize,
+                );
+            }
+            draw(0..1);
+            // SAFETY: As above, the scene's sprites match the shader's layout and slot.
+            unsafe {
+                command_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&instance_bindings.monochrome_sprites.buffer),
+                    instance_bindings.monochrome_sprites.offset,
+                    SpriteInputIndex::Sprites as usize,
+                );
+            }
+            start = index + 1;
+        }
+        draw(start..sprites.end);
     }
 
     fn draw_polychrome_sprites(
@@ -2136,6 +2198,103 @@ mod tests {
         let anonymous = identified_scene(0.1, false)?;
         assert_eq!(renderer.render_scene_to_image(&anonymous, small)?, drawn);
         assert!(renderer.retained_instances.is_none());
+        Ok(())
+    }
+
+    /// A scene with an opaque background and a monochrome sprite turning a quarter turn per
+    /// 250 ms, as a window paints an SVG with a timed rotation.
+    fn spinner_scene(renderer: &MetalRenderer) -> Result<Scene> {
+        use gpui::PlatformAtlas as _;
+
+        let tile_size = size(DevicePixels(16), DevicePixels(16));
+        // The left half of the tile is opaque, so every quarter turn looks different.
+        let bytes: Vec<u8> = (0..16 * 16)
+            .map(|index| if index % 16 < 8 { 255 } else { 0 })
+            .collect();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                    path: "spinner".into(),
+                    size: tile_size,
+                }),
+                &mut || Ok(Some((tile_size, std::borrow::Cow::Borrowed(&bytes[..])))),
+            )?
+            .context("spinner tile")?;
+        let full = Bounds {
+            origin: gpui::Point::default(),
+            size: size(ScaledPixels(48.0), ScaledPixels(48.0)),
+        };
+        let sprite_bounds = Bounds {
+            origin: gpui::point(ScaledPixels(16.0), ScaledPixels(16.0)),
+            size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds: full,
+            content_mask: ContentMask { bounds: full },
+            background: gpui::white().into(),
+            ..Default::default()
+        });
+        let sprite = gpui::MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile,
+            bounds: sprite_bounds,
+            content_mask: ContentMask { bounds: full },
+            color: gpui::blue(),
+            transformation: gpui::TransformationMatrix::unit(),
+        };
+        // A static sprite on each side, in the same batch as the animated one.
+        for x in [0.0, 32.0] {
+            let mut neighbor = sprite;
+            neighbor.bounds.origin.x = ScaledPixels(x);
+            scene.insert_primitive(neighbor);
+        }
+        scene.insert_animated_sprite_for_test(
+            sprite,
+            gpui::TimedTransformation::rotation(
+                std::time::Duration::from_secs(1),
+                gpui::Transformation::rotate(gpui::radians(0.)),
+            ),
+            gpui::point(gpui::px(24.0), gpui::px(24.0)),
+            1.0,
+        );
+        scene.finish();
+        scene.assign_contents_id_for_test();
+        Ok(scene)
+    }
+
+    #[test]
+    fn animated_presents_reuse_the_scene_and_draw_each_pose() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let image_size = size(DevicePixels(48), DevicePixels(48));
+        let mut scene = spinner_scene(&renderer)?;
+        let contents_id = scene.contents_id();
+        let start = renderer.render_scene_to_image(&scene, image_size)?;
+        assert_eq!(renderer.instance_writes, 1);
+
+        let mut poses = vec![start];
+        for quarter in 1..4 {
+            scene.advance_animations_for_test(std::time::Duration::from_millis(250 * quarter));
+            assert_eq!(
+                scene.contents_id(),
+                contents_id,
+                "moving animated sprites keeps the rest of the scene's id"
+            );
+            let pose = renderer.render_scene_to_image(&scene, image_size)?;
+            // A renderer that never saw the scene writes every instance, at this pose.
+            let mut fresh = MetalRenderer::new_headless(Default::default())?;
+            let mut expected = spinner_scene(&fresh)?;
+            expected.advance_animations_for_test(std::time::Duration::from_millis(250 * quarter));
+            assert_eq!(pose, fresh.render_scene_to_image(&expected, image_size)?);
+            assert!(!poses.contains(&pose), "quarter turn {quarter} looks new");
+            poses.push(pose);
+        }
+        assert_eq!(
+            renderer.instance_writes, 1,
+            "presenting an animation again reuses the scene's instances"
+        );
         Ok(())
     }
 

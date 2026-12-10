@@ -13869,7 +13869,8 @@ mod scene_contents_tests {
         let redrawn = contents_id(cx).expect("a drawn scene has a contents id");
         assert_ne!(redrawn, drawn);
 
-        // Moving an animated sprite before a present changes the scene, and its id.
+        // Moving an animated sprite before a present keeps the id, which doesn't cover the
+        // sprites the scene lists as animated.
         view.update(cx, |view, cx| {
             view.spinning = true;
             cx.notify();
@@ -13877,12 +13878,25 @@ mod scene_contents_tests {
         cx.run_until_parked();
         let animated = contents_id(cx).expect("a drawn scene has a contents id");
         assert_ne!(animated, redrawn);
+        let sprite = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| {
+                let scene = &window.rendered_frame.scene;
+                let animated: Vec<usize> = scene.animated_sprites().collect();
+                assert_eq!(
+                    animated.len(),
+                    1,
+                    "the spinner is the scene's one animated sprite"
+                );
+                scene.monochrome_sprites[animated[0]].transformation
+            })
+        };
+        let before = sprite(cx);
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.update(|window, cx| {
             window.advance_scene_animations(cx);
             window.present();
         });
-        let advanced = contents_id(cx).expect("an advanced scene keeps a contents id");
-        assert_ne!(advanced, animated);
+        assert_eq!(contents_id(cx), Some(animated));
+        assert_ne!(sprite(cx), before, "the listed sprite moved");
     }
 }

@@ -241,10 +241,11 @@ pub struct Scene {
 /// renderer asked to draw a scene with the same id again can reuse what it
 /// uploaded for it instead of writing every primitive again.
 ///
-/// Two scenes with the same id hold the same primitives. A window gives each
-/// scene it finishes a new id, and a new one again whenever it moves the
-/// scene's animated sprites before a present, which is the only change it
-/// makes to a finished scene.
+/// Two scenes with the same id hold the same primitives, except for the
+/// monochrome sprites listed by [`Scene::animated_sprites`]: the window moves
+/// those before every present, which is the only change it makes to a finished
+/// scene, so a renderer that reuses instances must take them from the scene each
+/// time it draws it. A window gives each scene it finishes a new id.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SceneContentsId(NonZeroU64);
 
@@ -276,6 +277,29 @@ impl Scene {
     #[cfg(any(test, feature = "test-support"))]
     pub fn assign_contents_id_for_test(&mut self) {
         self.assign_contents_id();
+    }
+
+    /// Lets a renderer's tests insert a sprite that turns with `transformation` around
+    /// `center`, as a window does for an SVG with a timed transformation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_animated_sprite_for_test(
+        &mut self,
+        sprite: MonochromeSprite,
+        transformation: TimedTransformation,
+        center: Point<Pixels>,
+        scale_factor: f32,
+    ) {
+        self.insert_animated_sprite(
+            sprite,
+            SpriteAnimation::new(transformation, center, scale_factor),
+        );
+    }
+
+    /// Lets a renderer's tests move the animated sprites to their pose at `elapsed`, as a
+    /// window does before each present.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance_animations_for_test(&mut self, elapsed: Duration) {
+        self.advance_animations(elapsed);
     }
 
     pub fn clear(&mut self) {
@@ -329,15 +353,10 @@ impl Scene {
 
     /// Moves every animated sprite to its pose at `elapsed` time on the app's
     /// synced animation clock, without the scene being rebuilt.
+    ///
+    /// The scene keeps its [`SceneContentsId`]: renderers read the sprites listed
+    /// by [`Self::animated_sprites`] again whenever they draw it.
     pub(crate) fn advance_animations(&mut self, elapsed: Duration) {
-        if self.animations.is_empty() {
-            return;
-        }
-        // The sprites change, so what a renderer uploaded for this scene no
-        // longer matches it.
-        if self.contents_id.is_some() {
-            self.assign_contents_id();
-        }
         for animation in &self.animations {
             let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
                 continue;
@@ -346,6 +365,16 @@ impl Scene {
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
+    }
+
+    /// The indices in [`Self::monochrome_sprites`] of the sprites the window
+    /// moves before each present, in no particular order.
+    pub fn animated_sprites(&self) -> impl Iterator<Item = usize> + '_ {
+        let sprite_count = self.monochrome_sprites.len();
+        self.animations
+            .iter()
+            .map(|animation| animation.sprite_index)
+            .filter(move |index| *index < sprite_count)
     }
 
     pub fn len(&self) -> usize {
