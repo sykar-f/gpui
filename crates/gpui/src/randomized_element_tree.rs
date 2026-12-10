@@ -3366,19 +3366,9 @@ mod tests {
             (AnyWindowHandle::from(window), root)
         });
 
-        // Hiding an ancestor of `.cached()` views can panic on `main` today, with or
-        // without the layout cache, so cached-view trees leave it out.
-        let mutations = RandomizedElementTreeMutationKind::ALL
-            .into_iter()
-            .filter(|kind| {
-                !config.cached_views
-                    || !matches!(
-                        kind,
-                        RandomizedElementTreeMutationKind::RootVisibility
-                            | RandomizedElementTreeMutationKind::ChildVisibility
-                    )
-            })
-            .collect::<Vec<_>>();
+        // Hiding an ancestor of `.cached()` views and showing it again used to replay
+        // their recorded ranges against a frame they didn't index, and panicked.
+        let mutations = RandomizedElementTreeMutationKind::ALL.to_vec();
         for step in 0..48 {
             let change = rng.random_range(0..100);
             let mutation = mutations[rng.random_range(0..mutations.len())];
