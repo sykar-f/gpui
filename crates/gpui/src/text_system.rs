@@ -230,6 +230,15 @@ impl Drop for MissingGlyphReceiver {
     }
 }
 
+/// How many glyphs [`TextSystem`] keeps the raster bounds of: as many as a table of 16384
+/// buckets holds before it grows, about 800 KB.
+///
+/// The bounds are keyed by every field of [`RenderGlyphParams`]: on macOS they don't depend on
+/// the subpixel position, but the wgpu, web and DirectWrite backends rasterize at the subpixel
+/// offset and DirectWrite measures subpixel-rendered glyphs as ClearType textures.
+const MAX_RASTER_BOUNDS: usize = 16_384 / 8 * 7;
+const _: () = assert!(size_of::<(RenderGlyphParams, Bounds<DevicePixels>)>() == 48);
+
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
@@ -545,6 +554,12 @@ impl TextSystem {
         } else {
             let mut raster_bounds = RwLockUpgradableReadGuard::upgrade(raster_bounds);
             let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
+            // Every size, scale, subpixel position and color dilation a glyph was painted at
+            // has its entry, so an app that zooms its text would grow the map without end.
+            // Windows keep the bounds of the glyphs they paint in their own glyph caches.
+            if raster_bounds.len() >= MAX_RASTER_BOUNDS {
+                raster_bounds.clear();
+            }
             raster_bounds.insert(params.clone(), bounds);
             Ok(bounds)
         }
@@ -1443,6 +1458,43 @@ pub fn font_name_with_fallbacks_shared<'a>(
 pub(crate) mod font_resolution_tests {
     use super::*;
     use crate::{NoopTextSystem, point, size};
+
+    #[test]
+    fn keeps_the_raster_bounds_of_a_bounded_number_of_glyphs() {
+        let platform = Arc::new(CountingTextSystem::new(1));
+        let text_system = TextSystem::new(platform.clone());
+        let params = |glyph_id: u32, font_size: f32| RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(glyph_id),
+            font_size: px(font_size),
+            subpixel_variant: point(glyph_id as u8 % 4, 0),
+            scale_factor: 2.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let first = text_system.raster_bounds(&params(1, 12.)).unwrap();
+        assert_eq!(
+            text_system.raster_bounds(&params(1, 12.)).unwrap(),
+            first,
+            "cached"
+        );
+        assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 1);
+
+        // Text zoomed through many sizes.
+        for font_size in 0..40 {
+            for glyph_id in 1..1000 {
+                text_system
+                    .raster_bounds(&params(glyph_id, 13. + font_size as f32 * 0.5))
+                    .unwrap();
+            }
+        }
+        let raster_bounds = text_system.raster_bounds.read();
+        assert!(raster_bounds.len() <= MAX_RASTER_BOUNDS);
+        assert!(raster_bounds.capacity() <= MAX_RASTER_BOUNDS);
+        drop(raster_bounds);
+        assert_eq!(text_system.raster_bounds(&params(1, 12.)).unwrap(), first);
+    }
 
     #[test]
     fn caches_resolved_font_fallbacks() {
