@@ -1740,7 +1740,9 @@ impl InstanceBufferWriter {
 
     fn grow(&mut self, required: usize) -> Result<()> {
         let mut pool = self.pool.lock();
-        let buffer_size = (pool.buffer_size * 2)
+        // Grow from the larger of the pool's size and this frame's buffer: completion handlers
+        // may have shrunk the pool since the frame took its buffer.
+        let buffer_size = (pool.buffer_size.max(self.current.size) * 2)
             .max(required.next_power_of_two())
             .min(MAX_INSTANCE_BUFFER_SIZE);
         anyhow::ensure!(
@@ -2052,6 +2054,34 @@ mod tests {
             pool.record_frame(0);
         }
         assert_eq!(pool.buffer_size(), MIN_INSTANCE_BUFFER_SIZE);
+    }
+
+    /// The pool shrinks in completion handlers, on a Metal thread, while the main thread may
+    /// be writing a frame into a buffer of the size before the shrink.
+    #[test]
+    fn frames_written_while_the_pool_shrinks_still_fit() -> Result<()> {
+        let pipelines = MetalPipelines::shared()?;
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let size = 2 * MIN_INSTANCE_BUFFER_SIZE;
+        pool.lock().reset(size);
+        let mut writer =
+            InstanceBufferWriter::new(&pipelines.device, &pool, pipelines.is_unified_memory)?;
+
+        // Other frames, of this window or another one sharing the pool, complete meanwhile.
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
+            pool.lock().record_frame(0);
+        }
+        assert_eq!(pool.lock().buffer_size(), MIN_INSTANCE_BUFFER_SIZE);
+
+        // Two lists of three quarters of the frame's buffer each: the second needs a buffer
+        // larger than the one the writer took, not only larger than the pool's new size.
+        let quads = vec![gpui::Quad::default(); size * 3 / 4 / mem::size_of::<gpui::Quad>()];
+        writer.write(&quads)?;
+        writer.write(&quads)?;
+        let (buffer, frame_bytes) = writer.finish();
+        assert!(buffer.size > size);
+        assert!(frame_bytes >= 2 * mem::size_of_val(&quads[..]));
+        Ok(())
     }
 
     #[test]
