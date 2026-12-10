@@ -43,6 +43,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Added
 
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
+- gpui: `BenchWindowContext::simulate_presentation_request` asks a benchmark window to present its last frame again, as the platform does when the window is exposed, so benchmarks can measure frames that present without drawing.
 
 ### Changed
 

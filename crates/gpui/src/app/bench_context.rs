@@ -1386,6 +1386,29 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
         platform_window.simulate_frame_request(crate::RequestFrameOptions::default());
     }
 
+    /// Asks the window to present its last frame again, as the platform does when the
+    /// window's contents are exposed (an X11 `Expose`, a Wayland surface that must be
+    /// committed). The window presents without drawing unless it is dirty.
+    ///
+    /// Must not be called from inside [`Self::update`]: the callback updates the window.
+    pub fn simulate_presentation_request(&mut self) {
+        let platform_window = {
+            let mut app = self.cx.app.borrow_mut();
+            app.windows
+                .get_mut(self.window.window_id())
+                .and_then(|window| window.as_deref_mut())
+                .expect("benchmark window was unexpectedly closed")
+                .platform_window
+                .as_test()
+                .expect("benchmark platform window")
+                .clone()
+        };
+        platform_window.simulate_frame_request(crate::RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+    }
+
     /// Measures unpaced window-level updates and rendering, for operations such as
     /// [`Self::simulate_resize`] that must run outside [`Self::update`].
     pub fn bench_window(&mut self, mut update: impl FnMut(&mut Self)) {

@@ -210,6 +210,8 @@ enum Scenario {
     /// Mouse moves within one row: input dispatch and hit testing over the whole table
     /// without a hover change, so without a frame.
     MouseMove(usize),
+    /// The platform asks for the last frame again, as on an expose: a present without a draw.
+    PresentOnly(usize),
 }
 
 impl fmt::Display for Scenario {
@@ -219,6 +221,7 @@ impl fmt::Display for Scenario {
             Scenario::Hover(rows) => write!(formatter, "hover-{rows}"),
             Scenario::Scroll(rows) => write!(formatter, "scroll-{rows}"),
             Scenario::MouseMove(rows) => write!(formatter, "mouse-move-{rows}"),
+            Scenario::PresentOnly(rows) => write!(formatter, "present-only-{rows}"),
         }
     }
 }
@@ -232,6 +235,7 @@ fn scenarios() -> Vec<Scenario> {
                 Scenario::Hover(rows),
                 Scenario::Scroll(rows),
                 Scenario::MouseMove(rows),
+                Scenario::PresentOnly(rows),
             ]
         })
         .collect()
@@ -306,7 +310,8 @@ fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
         Scenario::Refresh(rows)
         | Scenario::Hover(rows)
         | Scenario::Scroll(rows)
-        | Scenario::MouseMove(rows) => rows,
+        | Scenario::MouseMove(rows)
+        | Scenario::PresentOnly(rows) => rows,
     };
     cx.update(|cx: &mut App| {
         cx.text_system()
@@ -396,6 +401,18 @@ fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
             assert_eq!(
                 renders, renders_before_moves,
                 "{scenario}: moving within a row should not render the table"
+            );
+        }
+        Scenario::PresentOnly(_) => {
+            window.bench_window(|window| {
+                step += 1;
+                window.update(|window, _| digest_scene(scenario, step, window));
+                window.simulate_presentation_request();
+            });
+            let renders = window.update(|_, cx| table.read(cx).renders);
+            assert_eq!(
+                renders, renders_before,
+                "{scenario}: presenting the last frame should not render the table"
             );
         }
     }

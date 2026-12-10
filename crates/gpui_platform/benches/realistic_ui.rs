@@ -21,7 +21,10 @@
 //! long paragraph, whose cost grows with the paragraph), hovering,
 //! drag-resizing the window, and zooming the font size. The `-nested` variants of the
 //! cursor blink and typing frames also cache the tab bar and the editor inside the
-//! cached pane, to show what nested cached views save.
+//! cached pane, to show what nested cached views save. Two more measure frames that
+//! present without drawing: the platform asking for the last frame again
+//! (`present-only`), and a spinning icon in the status bar, which the window moves in
+//! the scene it already has (`spinner`).
 //! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts.
 //!
 //! Text needs the platform's real text system: `--features bench-support` enables
@@ -39,9 +42,10 @@ use gpui::{
     AnyElement, AnyView, App, AppContext as _, AssetSource, BenchAppContext, Context, Entity,
     FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
     ListAlignment, ListState, Modifiers, MouseMoveEvent, ParentElement as _, PlatformInput, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
-    StyledText, UniformListScrollHandle, Window, anchored, deferred, div, list, point,
-    prelude::FluentBuilder as _, px, rgb, size, svg, uniform_list,
+    ScrollStrategy, SharedString, SpriteAnimationId, StatefulInteractiveElement as _,
+    StyleRefinement, Styled as _, StyledText, TimedTransformation, Transformation,
+    UniformListScrollHandle, Window, anchored, deferred, div, list, point,
+    prelude::FluentBuilder as _, px, radians, rgb, size, svg, uniform_list,
 };
 
 const WINDOW_WIDTH: f32 = 1728.;
@@ -652,6 +656,8 @@ struct StatusBar {
     cursor: (usize, usize),
     errors: usize,
     warnings: usize,
+    /// Whether a spinner turns next to the agent button, as while an agent works.
+    spinner: bool,
 }
 
 impl Render for StatusBar {
@@ -722,6 +728,14 @@ impl Render for StatusBar {
                     ))
                     .child(text_button("language", None, "Rust"))
                     .child(text_button("line-ending", None, "LF"))
+                    .when(self.spinner, |this| {
+                        this.child(icon("icons/arrow_up.svg").with_timed_transformation(
+                            TimedTransformation::rotation(
+                                Duration::from_secs(1),
+                                Transformation::rotate(radians(0.)),
+                            ),
+                        ))
+                    })
                     .child(icon_button(
                         "status-agent",
                         "icons/ai_zed.svg",
@@ -1585,6 +1599,7 @@ struct Workspace {
     status_bar: Entity<StatusBar>,
     ui_font_size: f32,
     zooms: usize,
+    renders: usize,
 }
 
 impl Workspace {
@@ -1593,6 +1608,7 @@ impl Workspace {
             cursor: (140, 16),
             errors: 3,
             warnings: 12,
+            spinner: false,
         });
         let panes = (0..2)
             .map(|index| {
@@ -1627,6 +1643,7 @@ impl Workspace {
             status_bar,
             ui_font_size: 15.,
             zooms: 0,
+            renders: 0,
         }
     }
 
@@ -1687,6 +1704,7 @@ fn cached_with(view: impl Into<AnyView>, style: StyleRefinement) -> AnyElement {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
         let right_dock_width = ((f32::from(window.viewport_size().width) - WINDOW_WIDTH) * 0.25
             + RIGHT_DOCK_WIDTH)
             .clamp(280., RIGHT_DOCK_WIDTH);
@@ -1822,6 +1840,8 @@ enum Scenario {
     Tooltip,
     WindowResize,
     FontZoom,
+    PresentOnly,
+    Spinner,
 }
 
 impl fmt::Display for Scenario {
@@ -1841,6 +1861,8 @@ impl fmt::Display for Scenario {
             Scenario::Tooltip => "tooltip",
             Scenario::WindowResize => "window-resize",
             Scenario::FontZoom => "font-zoom",
+            Scenario::PresentOnly => "present-only",
+            Scenario::Spinner => "spinner",
         })
     }
 }
@@ -1861,6 +1883,8 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::Tooltip,
         Scenario::WindowResize,
         Scenario::FontZoom,
+        Scenario::PresentOnly,
+        Scenario::Spinner,
     ]
 }
 
@@ -2077,6 +2101,16 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
         });
         cx.run_until_idle();
     }
+    if matches!(scenario, Scenario::Spinner) {
+        window.update(|_, cx| {
+            let status_bar = workspace.read(cx).status_bar.clone();
+            status_bar.update(cx, |status_bar, cx| {
+                status_bar.spinner = true;
+                cx.notify();
+            })
+        });
+        cx.run_until_idle();
+    }
 
     let (glyphs, quads, shadows, paths, viewport) = window.update(|window, _| {
         let scene = window.rendered_scene();
@@ -2106,6 +2140,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
         );
     }
 
+    let renders_before = window.update(|_, cx| workspace.read(cx).renders);
     let mut step = 0usize;
     match scenario {
         Scenario::FullRefresh => cx.bench_renderer(workspace.clone(), |_, window, cx| {
@@ -2190,6 +2225,17 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             digest_scene(scenario, step, window);
             workspace.set_font_size(zoom_font_size(step), window, cx);
         }),
+        Scenario::PresentOnly => window.bench_window(|window| {
+            step += 1;
+            window.update(|window, _| digest_scene(scenario, step, window));
+            window.simulate_presentation_request();
+        }),
+        // Each present schedules the next frame while the spinner turns, so the
+        // frame delivered after every step presents the spinner's next pose.
+        Scenario::Spinner => window.bench_window(|window| {
+            step += 1;
+            window.update(|window, _| digest_scene(scenario, step, window));
+        }),
     }
 
     // Every measured iteration must have done its scenario's work exactly once.
@@ -2225,6 +2271,21 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             | Scenario::CursorBlink
             | Scenario::CursorBlinkNested
             | Scenario::Hover => step,
+            Scenario::PresentOnly | Scenario::Spinner => {
+                // These frames must present the scene they have, not draw a new one.
+                let renders = workspace.read(cx).renders;
+                assert_eq!(renders, renders_before, "{scenario} drew a frame");
+                assert_eq!(
+                    window
+                        .rendered_scene()
+                        .monochrome_sprites
+                        .iter()
+                        .any(|sprite| sprite.animation != SpriteAnimationId::NONE),
+                    matches!(scenario, Scenario::Spinner),
+                    "{scenario} should present a scene with an animation only with the spinner"
+                );
+                step
+            }
         };
         assert_eq!(completed, step, "{scenario} skipped or repeated work");
     });
