@@ -46,7 +46,8 @@ impl AnyView {
     /// [Context::notify] was called since it was rendered on the backing entity,
     /// on a view drawn inside it, or on an entity it read while it was drawn, or
     /// unless what it inherits from where it is drawn changed (bounds, content
-    /// mask, text style, opacity, rem size). [Window::refresh] ignores caching.
+    /// mask, text style, opacity, rem size, image cache). [Window::refresh] ignores
+    /// caching.
     /// A cached view inside another one is recycled when the outer one is drawn
     /// again, if it didn't change.
     pub fn cached(self, style: StyleRefinement) -> ViewElement<AnyView> {
@@ -258,7 +259,7 @@ impl<T: Render> Entity<T> {
     /// The rendered subtree is reused until the entity, a view drawn inside it, or
     /// an entity it read while it was drawn is notified, or what it inherits from
     /// where it is drawn changes (bounds, content mask, text style, opacity, rem
-    /// size). A cached view inside another one is reused when the outer one is
+    /// size, image cache). A cached view inside another one is reused when the outer one is
     /// drawn again, if it didn't change. Caching requires a definite size:
     /// a cached view is laid out from `style` and is *not* measured from its
     /// contents. Use [`ViewElement::new`] (or `.child(entity)`) for the
@@ -519,6 +520,9 @@ struct ViewElementCacheKey {
     opacity: f32,
     /// Rems inside the view are resolved against it when the view is laid out.
     rem_size: Pixels,
+    /// The image cache images inside the view are loaded through, if not the global one:
+    /// another cache can load them differently.
+    image_cache: Option<EntityId>,
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -732,6 +736,10 @@ fn prepaint_view(
                 let text_style = window.text_style();
                 let opacity = window.element_opacity();
                 let rem_size = window.rem_size();
+                let image_cache = window
+                    .image_cache_stack
+                    .last()
+                    .map(crate::AnyImageCache::entity_id);
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
@@ -741,6 +749,7 @@ fn prepaint_view(
                         && element_state.cache_key.text_style == text_style
                         && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                         && element_state.cache_key.rem_size == rem_size
+                        && element_state.cache_key.image_cache == image_cache
                         && !element_state.reads_ancestor_group
                         && element_state.prepaint_frame == window.rendered_frame_index
                         && element_state.paint_frame == window.rendered_frame_index
@@ -788,6 +797,7 @@ fn prepaint_view(
                     text_style,
                     opacity,
                     rem_size,
+                    image_cache,
                 };
                 let element_state = match element_state {
                     Some(mut element_state) => {
@@ -1805,6 +1815,32 @@ mod tests {
             })
             .expect("window should be open");
         assert_eq!(sprite_widths, [8.]);
+    }
+
+    /// A cached view inside an image cache element is drawn again when the element is
+    /// given another cache, which may load its images differently.
+    #[gpui::test]
+    fn cached_view_is_drawn_again_when_its_image_cache_changes(cx: &mut TestAppContext) {
+        let first = fixed_image_cache(8, cx);
+        let second = fixed_image_cache(6, cx);
+        let first_image = first.read_with(cx, |cache, _| cache.0.id);
+        let second_image = second.read_with(cx, |cache, _| cache.0.id);
+        let child = cx.new(|_| Picture { sized: true }).into();
+        let window = cx.add_window(|_, _| Gallery {
+            image_cache: first,
+            child,
+        });
+        draw(window.into(), cx);
+        assert_eq!(painted_images(window.into(), cx), [first_image]);
+
+        window
+            .update(cx, |gallery, _, cx| {
+                gallery.image_cache = second;
+                cx.notify();
+            })
+            .expect("window should be open");
+        draw(window.into(), cx);
+        assert_eq!(painted_images(window.into(), cx), [second_image]);
     }
 
     /// A title bar in a cached view keeps its window control areas in the frames that

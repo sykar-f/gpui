@@ -42,6 +42,11 @@ impl<I: ImageCache> From<Entity<I>> for AnyImageCache {
 }
 
 impl AnyImageCache {
+    /// The cache's entity, which tells two caches apart.
+    pub(crate) fn entity_id(&self) -> crate::EntityId {
+        self.image_cache.entity_id()
+    }
+
     /// Load an image given a resource
     /// returns the result of loading the image if it has finished loading, or None if it is still loading
     pub fn load(
@@ -130,7 +135,8 @@ impl Element for ImageCacheElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         // Children laid out during prepaint, such as the contents of a cached view or the
-        // items of a list, load their images while they are laid out.
+        // items of a list, load their images while they are laid out, and a cached view
+        // is drawn again when the cache it would load them through changes.
         let image_cache = self.image_cache_provider.provide(window, cx);
         window.with_image_cache(Some(image_cache), |window| {
             for child in &mut self.children {

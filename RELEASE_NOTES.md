@@ -115,6 +115,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Files dragged into a window, a drag coming back into its window from the platform, and a drag moving in from another window draw the drag-over styles of cached drop targets under the pointer at once, instead of only once the pointer crosses another hitbox when it entered over the same hitboxes as the previous drag.
 - gpui: Window control areas (`window_control_area`: the drag, close, minimize and maximize areas of a custom title bar) inside a cached view keep working in frames that reuse the view, instead of being lost until the view is drawn again.
 - gpui: Images laid out during prepaint below an `image_cache` element, such as in a cached view or a list item, are laid out with the image that cache loads, instead of with one loaded a second time through the global asset cache, which laid out an image without an explicit size at zero size until that load finished, or for good if it failed.
+- gpui: A cached view below an `image_cache` element is drawn again when the element is given another image cache, instead of keeping the images the previous cache loaded until the view is notified.
 
 - gpui_platform_linux: Wayland layer-shell windows keep explicitly requested dimensions and use compositor suggestions only for dimensions requested as zero.
 - gpui: `#[gpui::bench]`, `bench_group!`, and `bench_main!` reach Criterion through gpui, so a benchmark crate no longer needs its own `criterion` dependency to use them. ([#286](https://github.com/zed-industries/gpui/pull/286))
