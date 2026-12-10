@@ -38,7 +38,7 @@ use gpui::{
     Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
     TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
 };
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{
@@ -47,7 +47,7 @@ use pathfinder_geometry::{
     vector::Vector2F,
 };
 use smallvec::SmallVec;
-use std::{borrow::Cow, char, convert::TryFrom, ptr::NonNull, sync::Arc};
+use std::{borrow::Cow, char, convert::TryFrom, hash::BuildHasher as _, ptr::NonNull, sync::Arc};
 
 #[cfg(target_os = "macos")]
 use {
@@ -99,6 +99,9 @@ struct AppleTextSystemState {
     /// The characters before which a font run may be cut after a space, keyed like
     /// `sized_fonts`. See `probe_space_cuts`.
     space_cuts: FxHashMap<(FontId, u32), u128>,
+    /// Hashes of the font, size and first and last `MIN_CUT_RUN_LEN` bytes of runs laid out
+    /// uncut in a font and size not probed yet. See `run_cuts`.
+    run_ends: FxHashSet<u64>,
     line_pieces: Vec<LinePiece>,
     #[cfg(test)]
     stats: LayoutStats,
@@ -110,6 +113,8 @@ struct AppleTextSystemState {
 struct LayoutStats {
     /// Lines that CoreText shaped, whole lines and pieces alike, the probe's aside.
     core_text_lines: usize,
+    /// Lines that CoreText shaped for `probe_space_cuts`.
+    probe_lines: usize,
     /// Lines laid out from cached pieces of which at least one was cut from a run.
     composed_cut_lines: usize,
     /// Lines laid out whole because the rounding of their width was in doubt.
@@ -135,6 +140,9 @@ const MAX_LONG_LINE_PIECE_LEN: usize = 128;
 /// pieces it shares with the text laid out before. Shorter runs, such as code tokens and
 /// labels, are cached whole, and their fonts never probed.
 const MIN_CUT_RUN_LEN: usize = 32;
+
+/// `run_ends` is cleared rather than grown past this many entries.
+const MAX_RUN_ENDS: usize = 1024;
 
 /// Starts the text of the `run_layouts` key of a piece cut from a run after a space, which
 /// is shaped after that space; printable ASCII, the only text cached, never contains it.
@@ -233,6 +241,7 @@ impl AppleTextSystem {
             run_layout_key: Vec::new(),
             run_advances: Vec::new(),
             space_cuts: FxHashMap::default(),
+            run_ends: FxHashSet::default(),
             line_pieces: Vec::new(),
             #[cfg(test)]
             stats: LayoutStats::default(),
@@ -736,7 +745,11 @@ impl AppleTextSystemState {
                         continue;
                     }
                     let cuts = *cuts.get_or_insert_with(|| {
-                        self.space_cuts(run.font_id, run_font_size(font_size, run_ix))
+                        self.run_cuts(
+                            &text[run_start..run_end],
+                            run.font_id,
+                            run_font_size(font_size, run_ix),
+                        )
                     });
                     if cuts & (1 << (bytes[ix] - b' ')) != 0 {
                         pieces.push(LinePiece {
@@ -973,6 +986,51 @@ impl AppleTextSystemState {
         CTLine::new_with_attributed_string(string.as_concrete_TypeRef())
     }
 
+    /// The characters before which `cut_line` cuts a run at least `MIN_CUT_RUN_LEN` long, in
+    /// this font at this exact size, as bits `1 << (byte - b' ')`.
+    ///
+    /// Pieces only pay when a run shares them with a run laid out before at the same size,
+    /// which a paragraph that grows or is edited does, and the probe of a size costs a few
+    /// hundred small CoreText lines. A size that changes every frame, as an animated font
+    /// size or a pinch zoom gives, lays out every paragraph once at each size: probing it
+    /// and caching its pieces would cost far more than shaping the paragraphs whole. So in a
+    /// font and size that weren't probed yet, a run is cut only if it misses the cache whole
+    /// and starts or ends like a run laid out before in that font and size, as a paragraph
+    /// that is streamed or edited does; until then it is laid out uncut, as before runs were
+    /// cut. Counting sightings of a size instead would still probe every size that a zoom
+    /// lays out several paragraphs at.
+    fn run_cuts(&mut self, run_text: &str, font_id: FontId, font_size: Pixels) -> u128 {
+        let size_key = (font_id, f32::from(font_size).to_bits());
+        if let Some(&cuts) = self.space_cuts.get(&size_key) {
+            return cuts;
+        }
+        set_run_layout_key(
+            &mut self.run_layout_key,
+            font_id,
+            font_size,
+            run_text,
+            false,
+        );
+        if self
+            .run_layouts
+            .contains_key(self.run_layout_key.as_slice())
+        {
+            return 0;
+        }
+        let bytes = run_text.as_bytes();
+        let start = FxBuildHasher.hash_one((size_key, false, &bytes[..MIN_CUT_RUN_LEN]));
+        let end = FxBuildHasher.hash_one((size_key, true, &bytes[bytes.len() - MIN_CUT_RUN_LEN..]));
+        if self.run_ends.contains(&start) || self.run_ends.contains(&end) {
+            return self.space_cuts(font_id, font_size);
+        }
+        if self.run_ends.len() + 2 > MAX_RUN_ENDS {
+            self.run_ends.clear();
+        }
+        self.run_ends.insert(start);
+        self.run_ends.insert(end);
+        0
+    }
+
     /// The characters before which a run of printable ASCII in this font at this exact size
     /// may be cut after a space, as bits `1 << (byte - b' ')`.
     fn space_cuts(&mut self, font_id: FontId, font_size: Pixels) -> u128 {
@@ -1092,6 +1150,10 @@ impl AppleTextSystemState {
         font_size: Pixels,
         after_space: bool,
     ) -> Option<SmallVec<[ProbeGlyph; 4]>> {
+        #[cfg(test)]
+        {
+            self.stats.probe_lines += 1;
+        }
         let line = self.line_alone(text, font_id, font_size, after_space);
         let mut glyphs = SmallVec::<[ProbeGlyph; 4]>::new();
         let mut x = 0.0f64;
@@ -2824,6 +2886,87 @@ mod tests {
             );
             assert_eq!(state.stats.width_fallbacks, 0, "{name}: {:?}", state.stats);
             state.stats = Default::default();
+        }
+    }
+
+    /// An animated font size, or a pinch zoom, lays out every paragraph once at each size,
+    /// which pieces can't pay for: probe included, that must shape no more CoreText lines
+    /// than laying each paragraph out whole, as before runs were cut, and cache no pieces.
+    #[test]
+    fn test_layout_line_at_ever_new_sizes_shapes_no_more_than_whole_lines() {
+        let fonts = fonts_with_bundled();
+        let mut rng = XorShift(0x5eed_1234_5678_9abc);
+        // Paragraphs under and over `MAX_RUN_LAYOUT_LINE_LEN`.
+        let paragraphs = [12, 40, 70, 120, 200]
+            .map(|words| prose_line(&mut rng, words))
+            .to_vec();
+        assert!(paragraphs[0].len() < MAX_RUN_LAYOUT_LINE_LEN);
+        assert!(paragraphs[4].len() > 2 * MAX_RUN_LAYOUT_LINE_LEN);
+        let sizes = (0..60)
+            .map(|step| 12. + step as f32 * 0.25)
+            .collect::<Vec<_>>();
+        for name in ["IBM Plex Sans", "Helvetica", ".SystemUIFont"] {
+            let font_id = fonts.font_id(&font(name)).unwrap();
+            let mut state = fonts.0.write();
+            let mut lines = 0;
+            let mut calls = 0;
+            for &size in &sizes {
+                for paragraph in &paragraphs {
+                    let runs = [FontRun {
+                        font_id,
+                        len: paragraph.len(),
+                    }];
+                    let before = state.stats.core_text_lines + state.stats.probe_lines;
+                    let layout = state.layout_line(paragraph, px(size), &runs);
+                    lines += state.stats.core_text_lines + state.stats.probe_lines - before;
+                    calls += 1;
+                    let whole = state.layout_whole_line(paragraph, px(size), &runs, None);
+                    assert_layouts_equal(&layout, &whole, &|| format!("{name} {size}"));
+                }
+            }
+            // Laid out whole, every paragraph is one CoreText line.
+            assert!(
+                lines <= calls,
+                "{name}: {lines} lines for {calls} paragraphs"
+            );
+            assert!(
+                state.run_layouts.len() <= calls,
+                "{name}: {} cached pieces",
+                state.run_layouts.len()
+            );
+
+            // A size visited again, as `font-zoom` cycles them, finds the paragraphs that fit
+            // the cache cached whole.
+            for &size in &sizes[sizes.len() - 1..] {
+                for paragraph in &paragraphs[..3] {
+                    let runs = [FontRun {
+                        font_id,
+                        len: paragraph.len(),
+                    }];
+                    let before = state.stats.core_text_lines + state.stats.probe_lines;
+                    state.layout_line(paragraph, px(size), &runs);
+                    let lines = state.stats.core_text_lines + state.stats.probe_lines - before;
+                    assert_eq!(lines, 0, "{name} {size}: {paragraph:?}");
+                }
+            }
+
+            // A paragraph edited at its start, as one typed into, is still cut into pieces
+            // once it was seen before, so that it shapes only the piece that changed.
+            let mut text = paragraphs[3].clone();
+            let composed = state.stats.composed_cut_lines;
+            for step in 0..20 {
+                text.insert_str(0, ["To ", "the ", "a "][step % 3]);
+                let runs = [FontRun {
+                    font_id,
+                    len: text.len(),
+                }];
+                state.layout_line(&text, px(15.), &runs);
+            }
+            assert!(
+                state.stats.composed_cut_lines - composed >= 17,
+                "{name}: {:?}",
+                state.stats
+            );
         }
     }
 
