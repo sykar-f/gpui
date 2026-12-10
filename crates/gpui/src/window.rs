@@ -1348,7 +1348,12 @@ impl Frame {
     }
 
     pub(crate) fn finish(&mut self, prev_frame: &mut Self) {
+        // The states drawn this frame were taken from the previous frame's map already;
+        // what is left there belongs to elements whose cached views were reused, if any.
         for element_state_key in &self.accessed_element_states {
+            if prev_frame.element_states.is_empty() {
+                break;
+            }
             if let Some((element_state_key, element_state)) =
                 prev_frame.element_states.remove_entry(element_state_key)
             {
@@ -2046,6 +2051,9 @@ struct PendingInput {
 
 pub(crate) struct ElementStateBox {
     pub(crate) inner: Box<dyn Any>,
+    /// Where in `accessed_element_states` the frame whose map holds the state recorded
+    /// the access that put it there.
+    accessed_index: usize,
     #[cfg(debug_assertions)]
     pub(crate) type_name: &'static str,
 }
@@ -5437,11 +5445,12 @@ impl Window {
     {
         self.invalidator.debug_assert_paint_or_prepaint();
 
-        let (key, state) = self.take_element_state(global_id, TypeId::of::<S>());
+        let (key, accessed_index, state) = self.take_element_state(global_id, TypeId::of::<S>());
 
         if let Some(any) = state {
             let ElementStateBox {
                 inner,
+                accessed_index: _,
                 #[cfg(debug_assertions)]
                 type_name,
             } = any;
@@ -5477,6 +5486,7 @@ impl Window {
                 key,
                 ElementStateBox {
                     inner: state_box,
+                    accessed_index,
                     #[cfg(debug_assertions)]
                     type_name,
                 },
@@ -5488,6 +5498,7 @@ impl Window {
                 key,
                 ElementStateBox {
                     inner: Box::new(Some(state)),
+                    accessed_index,
                     #[cfg(debug_assertions)]
                     type_name: std::any::type_name::<S>(),
                 },
@@ -8897,20 +8908,38 @@ impl Window {
         let _ = self.dispatch_event(event, cx);
     }
 
+    /// Takes the state from this frame's map, where an earlier access in this frame put
+    /// it, or else from the last frame's, and records the access in
+    /// `accessed_element_states` unless an earlier access in this frame did. Returns where
+    /// the access is recorded.
+    ///
+    /// A cached view reuses an element's prepaint and paint together, and with them the
+    /// accesses recorded in either, so one record per key and frame carries the state of
+    /// every element inside it to the next frame.
     #[inline(never)]
     fn take_element_state(
         &mut self,
         global_id: &GlobalElementId,
         state_type: TypeId,
-    ) -> ((GlobalElementId, TypeId), Option<ElementStateBox>) {
+    ) -> ((GlobalElementId, TypeId), usize, Option<ElementStateBox>) {
         let key = (global_id.clone(), state_type);
-        self.next_frame.accessed_element_states.push(key.clone());
-        let state = self
-            .next_frame
-            .element_states
-            .remove(&key)
-            .or_else(|| self.rendered_frame.element_states.remove(&key));
-        (key, state)
+        let accessed = &mut self.next_frame.accessed_element_states;
+        let state = match self.next_frame.element_states.remove(&key) {
+            Some(state) => {
+                // A transaction rolled back since may have dropped the record.
+                if accessed
+                    .get(state.accessed_index)
+                    .is_some_and(|recorded| *recorded == key)
+                {
+                    return (key, state.accessed_index, Some(state));
+                }
+                Some(state)
+            }
+            None => self.rendered_frame.element_states.remove(&key),
+        };
+        let accessed_index = accessed.len();
+        accessed.push(key.clone());
+        (key, accessed_index, state)
     }
 
     #[inline(never)]
@@ -12366,6 +12395,125 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn element_state_inside_a_cached_view_survives_reused_frames(cx: &mut TestAppContext) {
+        use crate::{
+            App, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, Style,
+        };
+
+        /// Reads its state in every phase and counts its prepaints in it.
+        struct Probe {
+            seen: Rc<RefCell<Vec<u32>>>,
+        }
+
+        impl Element for Probe {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<ElementId> {
+                Some("probe".into())
+            }
+
+            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                id: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, ()) {
+                window
+                    .with_element_state::<u32, _>(id.unwrap(), |count, _| ((), count.unwrap_or(0)));
+                let mut style = Style::default();
+                style.size = size(px(10.), px(10.)).map(Into::into);
+                (window.request_layout(style, [], cx), ())
+            }
+
+            fn prepaint(
+                &mut self,
+                id: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                window.with_element_state::<u32, _>(id.unwrap(), |count, _| {
+                    let count = count.unwrap_or(0) + 1;
+                    self.seen.borrow_mut().push(count);
+                    ((), count)
+                });
+            }
+
+            fn paint(
+                &mut self,
+                id: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                window.with_element_state::<u32, _>(id.unwrap(), |count, _| {
+                    let count = count.expect("prepaint stored the state");
+                    ((), count)
+                });
+            }
+        }
+
+        struct Child {
+            seen: Rc<RefCell<Vec<u32>>>,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(Probe {
+                    seen: self.seen.clone(),
+                })
+            }
+        }
+
+        struct Root {
+            child: Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let child = cx.new(|_| Child { seen: seen.clone() });
+        let window = cx.add_window({
+            let child = child.clone();
+            |_, _| Root { child }
+        });
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        draw(cx);
+        // The root draws again while the child's output is reused, then the child draws.
+        for _ in 0..2 {
+            for _ in 0..3 {
+                window.update(cx, |_, _, cx| cx.notify()).unwrap();
+                draw(cx);
+            }
+            child.update(cx, |_, cx| cx.notify());
+            draw(cx);
+        }
+        assert_eq!(*seen.borrow(), [1, 2, 3]);
     }
 
     #[gpui::test]
