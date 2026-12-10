@@ -218,6 +218,11 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
 impl MacPlatform {
     pub fn new(headless: bool) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
+        if !headless {
+            // Overlaps the Metal device lookup, shader library and pipeline builds with the
+            // launch work the main thread does before it opens the first window.
+            renderer::prepare_shared_resources();
+        }
         let dispatcher = Arc::new(AppleDispatcher::new());
 
         #[cfg(feature = "font-kit")]
