@@ -93,7 +93,9 @@ struct InstanceBuffer {
     size: usize,
 }
 
-// SAFETY: Each buffer has one CPU writer and returns to the mutex-protected pool only after GPU completion.
+// SAFETY: Each buffer has one CPU writer, and returns to the mutex-protected pool, the only
+// place a writer gets a buffer from, only once every frame that reads it has completed on the
+// GPU and the renderer no longer keeps it for presenting its scene again.
 unsafe impl Send for InstanceBuffer {}
 
 /// An instance buffer a frame wrote, shared by everything that may still read it: the
