@@ -998,8 +998,11 @@ impl LineGlyphCache {
     }
 }
 
-// What the map of the line glyph cache takes per bucket, and what a line takes besides.
+// What the map of the line glyph cache takes per bucket, and what a line takes besides,
+// where pointers are 64 bits. Both are smaller on 32-bit targets such as wasm32.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<(LineGlyphsKey, Box<LineGlyphs>)>() == 40);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<LineGlyphs>() == 520);
 
 /// What a line's glyphs are placed from on the x axis, but for what [`LineGlyphs::matches`]

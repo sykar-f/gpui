@@ -237,6 +237,8 @@ impl Drop for MissingGlyphReceiver {
 /// the subpixel position, but the wgpu, web and DirectWrite backends rasterize at the subpixel
 /// offset and DirectWrite measures subpixel-rendered glyphs as ClearType textures.
 const MAX_RASTER_BOUNDS: usize = 16_384 / 8 * 7;
+// The size the bound above was chosen for; it is smaller where pointers are 32 bits.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<(RenderGlyphParams, Bounds<DevicePixels>)>() == 48);
 
 /// The GPUI text rendering sub system.
