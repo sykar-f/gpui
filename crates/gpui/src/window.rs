@@ -2147,6 +2147,9 @@ pub struct Window {
     pub(crate) reused_demand: FrameDemand,
     /// What drawing this window from scratch needed at its last draw.
     demand: FrameDemand,
+    /// Images painted this frame whose pixels must be decoded again, with the view that
+    /// painted each, started in the background at the end of the frame.
+    pending_image_decodes: Vec<(Arc<RenderImage>, EntityId)>,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -3398,6 +3401,7 @@ impl Window {
             refreshing: false,
             reused_demand: FrameDemand::default(),
             demand: FrameDemand::default(),
+            pending_image_decodes: Vec::new(),
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -5059,6 +5063,10 @@ impl Window {
                 .window_profiler
                 .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
             self.debug_frame_overlay.record_frame(draw_duration);
+        }
+
+        for (image, view) in mem::take(&mut self.pending_image_decodes) {
+            image.decode_in_background(view, cx);
         }
 
         // Exit the scope to obtain the arena-clear token this draw owes; the
@@ -6984,8 +6992,12 @@ impl Window {
                 Ok(data.raster_bytes(&raster)?.map(|bytes| (frame_size, bytes)))
             })?
         else {
-            // The image could not produce its pixels again after the atlas evicted them, and
-            // reported why the first time.
+            // An image whose pixels an earlier upload took gets them back in the background,
+            // and the view that paints it is notified then; until then nothing is painted.
+            // One that could not decode them again reported why the first time.
+            if data.needs_decode() {
+                self.pending_image_decodes.push((data, self.current_view()));
+            }
             return Ok(());
         };
 
@@ -14052,6 +14064,74 @@ mod tests {
             decodes.load(std::sync::atomic::Ordering::SeqCst),
             decodes_after_failure
         );
+    }
+
+    #[gpui::test]
+    fn test_evicted_image_is_decoded_again_off_the_foreground(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let image = Arc::new(
+            RenderImage::decode(Box::new({
+                let decodes = decodes.clone();
+                move || {
+                    decodes.fetch_add(1, SeqCst);
+                    Ok(SmallVec::from_elem(
+                        image::Frame::new(image::RgbaImage::new(8, 8)),
+                        1,
+                    ))
+                }
+            }))
+            .expect("the image decodes"),
+        );
+        let other = make_test_render_image(1, 8, 8);
+        // A budget of zero evicts an image the first frame it is not painted, as the real
+        // budget does for an image larger than it.
+        let (view, cx) = cx.add_window_view(|window, _| {
+            window.set_max_inactive_image_atlas_bytes(0);
+            ImgTestView {
+                source: image.clone().into(),
+                sizes: vec![px(16.)],
+            }
+        });
+        assert_eq!(draw_image_tile_sizes(cx).len(), 1);
+        view.update(cx, |view, cx| {
+            view.source = other.clone().into();
+            cx.notify();
+        });
+        assert_eq!(draw_image_tile_sizes(cx).len(), 1);
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
+
+        // Shown again, the image is not decoded while the window draws.
+        let decodes_before = decodes.load(SeqCst);
+        view.update(cx, |view, cx| {
+            view.source = image.clone().into();
+            cx.notify();
+        });
+        let painted = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.rendered_frame.scene.polychrome_sprites.len()
+        });
+        assert_eq!(
+            decodes.load(SeqCst),
+            decodes_before,
+            "the image was decoded on the foreground while the window drew"
+        );
+        assert_eq!(painted, 0, "nothing is painted until the pixels are back");
+
+        // Decoded in the background, it is painted in the frame that follows, which the
+        // view's notification schedules (the test platform draws it while parking).
+        cx.run_until_parked();
+        assert_eq!(decodes.load(SeqCst), decodes_before + 1);
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+        let painted = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.rendered_frame.scene.polychrome_sprites.len()
+        });
+        assert_eq!(painted, 1);
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+        assert!(!holds_pixels(&image));
+        assert_eq!(decodes.load(SeqCst), decodes_before + 1);
     }
 
     struct RowsView {

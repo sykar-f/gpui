@@ -1,6 +1,6 @@
 use crate::{
-    DevicePixels, MAX_SVG_RASTER_SIZE, ParsedSvg, Pixels, Result, SMOOTH_SVG_SCALE_FACTOR,
-    SharedString, Size, SvgSize, size,
+    App, DevicePixels, EntityId, MAX_SVG_RASTER_SIZE, ParsedSvg, Pixels, Result,
+    SMOOTH_SVG_SCALE_FACTOR, SharedString, Size, SvgSize, size,
 };
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -10,7 +10,10 @@ use std::{
     borrow::Cow,
     fmt,
     hash::Hash,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 /// A source of assets for this app to use.
@@ -74,6 +77,9 @@ struct DecodedImage {
     /// Set when decoding again failed, so a paint that cannot get the pixels gives up quietly
     /// instead of decoding and logging in every frame.
     decode_failed: AtomicBool,
+    /// While the pixels are decoded again in the background, the views to notify when they
+    /// are back; `None` when no decode is under way.
+    waiting_views: Mutex<Option<SmallVec<[EntityId; 2]>>>,
 }
 
 impl DecodedImage {
@@ -150,6 +156,7 @@ impl RenderImage {
                 pixels: Mutex::new(Some(frame.into_buffer().into_raw())),
                 decode,
                 decode_failed: AtomicBool::new(false),
+                waiting_views: Mutex::new(None),
             })
         } else {
             ImageData::Frames(frames)
@@ -334,8 +341,9 @@ impl RenderImage {
     }
 
     /// The pixels to upload for `raster`, as [`Self::raster`] returned it, or `None` if there
-    /// is nothing to paint. A still image that `img()` decoded hands over the pixels it was
-    /// loaded with, keeping none, and decodes them again for later uploads.
+    /// is nothing to paint now. A still image that `img()` decoded hands over the pixels it
+    /// holds, keeping none; it has none after an earlier upload took them, until
+    /// [`Self::decode_in_background`] brings them back.
     pub(crate) fn raster_bytes(&self, raster: &ImageRaster) -> Result<Option<Cow<'_, [u8]>>> {
         match &self.data {
             ImageData::Frames(frames) => {
@@ -354,19 +362,9 @@ impl RenderImage {
                 raster.params.frame_index
             )),
             ImageData::Decoded(decoded) => {
-                if let Some(pixels) = decoded.pixels.lock().take() {
-                    return Ok(Some(Cow::Owned(pixels)));
-                }
-                if decoded.decode_failed.load(SeqCst) {
-                    return Ok(None);
-                }
-                match decoded.decode_again() {
-                    Ok(pixels) => Ok(Some(Cow::Owned(pixels))),
-                    Err(error) => {
-                        decoded.decode_failed.store(true, SeqCst);
-                        Err(error.context("decoding the image again for the atlas"))
-                    }
-                }
+                // Decoding is not done here: this runs on the foreground, and a large image
+                // takes hundreds of milliseconds to decode.
+                Ok(decoded.pixels.lock().take().map(Cow::Owned))
             }
             ImageData::Vector(vector) => {
                 let (size, bytes) = vector
@@ -376,6 +374,62 @@ impl RenderImage {
                 Ok(Some(Cow::Owned(bytes)))
             }
         }
+    }
+
+    /// Whether painting the image needs its pixels decoded again, which an earlier upload
+    /// took: [`Self::raster_bytes`] has none to give until [`Self::decode_in_background`]
+    /// brings them back.
+    pub(crate) fn needs_decode(&self) -> bool {
+        match &self.data {
+            ImageData::Decoded(decoded) => {
+                !decoded.decode_failed.load(SeqCst) && decoded.pixels.lock().is_none()
+            }
+            ImageData::Frames(_) | ImageData::Vector(_) => false,
+        }
+    }
+
+    /// Decodes the image's pixels again on the background executor, unless that is already
+    /// under way, and notifies `view` once they are back so that it paints the image again.
+    /// A decode that fails is logged once, and the image is then not painted.
+    pub(crate) fn decode_in_background(self: &Arc<Self>, view: EntityId, cx: &mut App) {
+        let ImageData::Decoded(decoded) = &self.data else {
+            return;
+        };
+        {
+            let mut waiting_views = decoded.waiting_views.lock();
+            if let Some(views) = waiting_views.as_mut() {
+                if !views.contains(&view) {
+                    views.push(view);
+                }
+                return;
+            }
+            *waiting_views = Some(SmallVec::from_elem(view, 1));
+        }
+        let image = Arc::downgrade(self);
+        let decode = cx.background_executor().spawn(async move {
+            let image = image.upgrade()?;
+            let ImageData::Decoded(decoded) = &image.data else {
+                return None;
+            };
+            match decoded.decode_again() {
+                Ok(pixels) => *decoded.pixels.lock() = Some(pixels),
+                Err(error) => {
+                    log::error!("failed to decode the image again: {error:#}");
+                    decoded.decode_failed.store(true, SeqCst);
+                }
+            }
+            decoded.waiting_views.lock().take()
+        });
+        cx.spawn(async move |cx| {
+            if let Some(views) = decode.await {
+                cx.update(|cx| {
+                    for view in views {
+                        cx.notify(view);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// Whether the image holds decoded pixels that it could drop and decode again.
