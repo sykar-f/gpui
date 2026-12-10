@@ -19,7 +19,9 @@
 //! refresh, a cursor blink, typing with a completion menu open, scrolling an editor,
 //! moving the selection in the file tree, streaming a chat reply (also into one
 //! long paragraph, whose cost grows with the paragraph), hovering,
-//! drag-resizing the window, and zooming the font size.
+//! drag-resizing the window, and zooming the font size. The `-nested` variants of the
+//! cursor blink and typing frames also cache the tab bar and the editor inside the
+//! cached pane, to show what nested cached views save.
 //! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts.
 //!
 //! Text needs the platform's real text system: `--features bench-support` enables
@@ -741,6 +743,8 @@ struct Editor {
     scrolls: usize,
     font_size: f32,
     status_bar: Entity<StatusBar>,
+    /// Drawn as a cached view inside its pane, which then supplies its size.
+    cached: bool,
 }
 
 const COMPLETIONS: &[(&str, &str)] = &[
@@ -768,6 +772,7 @@ impl Editor {
             scrolls: 0,
             font_size: BUFFER_FONT_SIZE,
             status_bar,
+            cached: false,
         }
     }
 
@@ -899,6 +904,7 @@ impl Render for Editor {
             .flex()
             .flex_1()
             .min_h_0()
+            .when(self.cached, |this| this.size_full())
             .overflow_hidden()
             .bg(Theme::editor())
             .font_family(BUFFER_FONT)
@@ -1047,6 +1053,9 @@ struct Pane {
     tabs: Vec<SharedString>,
     active_tab: usize,
     editor: Entity<Editor>,
+    /// Set in the `-nested` scenarios, where the tab bar and the editor are cached
+    /// views inside the cached pane.
+    tab_bar: Option<Entity<TabBar>>,
 }
 
 impl Render for Pane {
@@ -1062,80 +1071,13 @@ impl Render for Pane {
             .flex_col()
             .size_full()
             .on_action(|_: &gpui::NoAction, _, _| {})
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(32.))
-                    .bg(Theme::surface())
-                    .border_b_1()
-                    .border_color(Theme::border())
-                    .child(
-                        div()
-                            .id(("tabs", pane_index))
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .children(self.tabs.iter().enumerate().map(|(index, label)| {
-                                let is_active = index == active_tab;
-                                div()
-                                    .id(("tab", index))
-                                    .group("tab")
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_1()
-                                    .h_full()
-                                    .px_2()
-                                    .border_r_1()
-                                    .border_color(Theme::border())
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .text_color(if is_active {
-                                        Theme::text()
-                                    } else {
-                                        Theme::text_muted()
-                                    })
-                                    .when(is_active, |this| this.bg(Theme::editor()))
-                                    .hover(|style| style.bg(Theme::hover()))
-                                    .on_click(|_, _, _| {})
-                                    .on_mouse_down(gpui::MouseButton::Middle, |_, _, _| {})
-                                    .tooltip(tooltip("crates/editor/src/element.rs"))
-                                    .child(icon(if index % 3 == 0 {
-                                        "icons/file_code.svg"
-                                    } else {
-                                        "icons/file_rust.svg"
-                                    }))
-                                    .child(label.clone())
-                                    .child(
-                                        div()
-                                            .id("close")
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .size(px(16.))
-                                            .rounded(px(4.))
-                                            .hover(|style| style.bg(Theme::active()))
-                                            .on_click(|_, _, _| {})
-                                            .child(icon("icons/close.svg").size(px(12.))),
-                                    )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1()
-                            .px_1()
-                            .border_l_1()
-                            .border_color(Theme::border())
-                            .child(icon_button("new-tab", "icons/plus.svg", "New File"))
-                            .child(icon_button("split", "icons/split.svg", "Split Pane"))
-                            .child(icon_button("pane-menu", "icons/ellipsis.svg", "More")),
-                    ),
-            )
+            .child(match &self.tab_bar {
+                Some(tab_bar) => cached_with(
+                    tab_bar.clone(),
+                    StyleRefinement::default().flex_none().w_full().h(px(32.)),
+                ),
+                None => render_tab_bar(pane_index, &self.tabs, active_tab).into_any_element(),
+            })
             .child(
                 div()
                     .flex()
@@ -1193,8 +1135,105 @@ impl Render for Pane {
                             )),
                     ),
             )
-            .child(self.editor.clone())
+            .child(if self.tab_bar.is_some() {
+                cached_with(
+                    self.editor.clone(),
+                    StyleRefinement::default().flex_1().min_h_0().w_full(),
+                )
+            } else {
+                self.editor.clone().into_any_element()
+            })
     }
+}
+
+/// A pane's tab bar as its own view, cached inside the pane in the `-nested` scenarios.
+struct TabBar {
+    index: usize,
+    tabs: Vec<SharedString>,
+    active_tab: usize,
+}
+
+impl Render for TabBar {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        render_tab_bar(self.index, &self.tabs, self.active_tab).size_full()
+    }
+}
+
+/// A pane's tab bar, drawn by the pane itself or, in the `-nested` scenarios, by a
+/// cached `TabBar` view inside it.
+fn render_tab_bar(pane_index: usize, tabs: &[SharedString], active_tab: usize) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .h(px(32.))
+        .bg(Theme::surface())
+        .border_b_1()
+        .border_color(Theme::border())
+        .child(
+            div()
+                .id(("tabs", pane_index))
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_x_scroll()
+                .children(tabs.iter().enumerate().map(|(index, label)| {
+                    let is_active = index == active_tab;
+                    div()
+                        .id(("tab", index))
+                        .group("tab")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .h_full()
+                        .px_2()
+                        .border_r_1()
+                        .border_color(Theme::border())
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(if is_active {
+                            Theme::text()
+                        } else {
+                            Theme::text_muted()
+                        })
+                        .when(is_active, |this| this.bg(Theme::editor()))
+                        .hover(|style| style.bg(Theme::hover()))
+                        .on_click(|_, _, _| {})
+                        .on_mouse_down(gpui::MouseButton::Middle, |_, _, _| {})
+                        .tooltip(tooltip("crates/editor/src/element.rs"))
+                        .child(icon(if index % 3 == 0 {
+                            "icons/file_code.svg"
+                        } else {
+                            "icons/file_rust.svg"
+                        }))
+                        .child(label.clone())
+                        .child(
+                            div()
+                                .id("close")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(16.))
+                                .rounded(px(4.))
+                                .hover(|style| style.bg(Theme::active()))
+                                .on_click(|_, _, _| {})
+                                .child(icon("icons/close.svg").size(px(12.))),
+                        )
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .border_l_1()
+                .border_color(Theme::border())
+                .child(icon_button("new-tab", "icons/plus.svg", "New File"))
+                .child(icon_button("split", "icons/split.svg", "Split Pane"))
+                .child(icon_button("pane-menu", "icons/ellipsis.svg", "More")),
+        )
 }
 
 struct ChatMessage {
@@ -1516,6 +1555,7 @@ impl Workspace {
                         .collect(),
                     active_tab: 2,
                     editor,
+                    tab_bar: None,
                 })
             })
             .collect();
@@ -1538,6 +1578,22 @@ impl Workspace {
         self.panes[0].read(cx).editor.clone()
     }
 
+    /// Makes each pane's tab bar and editor cached views inside the cached pane, as
+    /// an application that caches at finer grain than its panes would.
+    fn nest_cached_views(&mut self, cx: &mut Context<Self>) {
+        for pane in &self.panes {
+            pane.update(cx, |pane, cx| {
+                pane.tab_bar = Some(cx.new(|_| TabBar {
+                    index: pane.index,
+                    tabs: pane.tabs.clone(),
+                    active_tab: pane.active_tab,
+                }));
+                pane.editor.update(cx, |editor, _| editor.cached = true);
+            });
+        }
+        cx.notify();
+    }
+
     fn set_font_size(&mut self, font_size: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.ui_font_size = font_size;
         self.zooms += 1;
@@ -1554,9 +1610,11 @@ impl Workspace {
 }
 
 fn cached(view: impl Into<AnyView>) -> AnyElement {
-    view.into()
-        .cached(StyleRefinement::default().flex().flex_col().size_full())
-        .into_any_element()
+    cached_with(view, StyleRefinement::default().flex().flex_col().size_full())
+}
+
+fn cached_with(view: impl Into<AnyView>, style: StyleRefinement) -> AnyElement {
+    view.into().cached(style).into_any_element()
 }
 
 impl Render for Workspace {
@@ -1681,6 +1739,10 @@ enum Scenario {
     FullRefresh,
     CursorBlink,
     Typing,
+    /// `CursorBlink` with the tab bar and the editor cached inside the cached pane.
+    CursorBlinkNested,
+    /// `Typing` with the tab bar and the editor cached inside the cached pane.
+    TypingNested,
     EditorScroll,
     ProjectPanelNavigation,
     AgentStreaming,
@@ -1696,6 +1758,8 @@ impl fmt::Display for Scenario {
             Scenario::FullRefresh => "full-refresh",
             Scenario::CursorBlink => "cursor-blink",
             Scenario::Typing => "typing",
+            Scenario::CursorBlinkNested => "cursor-blink-nested",
+            Scenario::TypingNested => "typing-nested",
             Scenario::EditorScroll => "editor-scroll",
             Scenario::ProjectPanelNavigation => "project-panel-navigation",
             Scenario::AgentStreaming => "agent-streaming",
@@ -1712,6 +1776,8 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::FullRefresh,
         Scenario::CursorBlink,
         Scenario::Typing,
+        Scenario::CursorBlinkNested,
+        Scenario::TypingNested,
         Scenario::EditorScroll,
         Scenario::ProjectPanelNavigation,
         Scenario::AgentStreaming,
@@ -1829,6 +1895,9 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     let mut window = cx.add_empty_window();
     window.simulate_resize(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)));
     let workspace = window.update(|window, cx| window.replace_root(cx, |_, cx| Workspace::new(cx)));
+    if matches!(scenario, Scenario::CursorBlinkNested | Scenario::TypingNested) {
+        window.update(|_, cx| workspace.update(cx, Workspace::nest_cached_views));
+    }
     cx.run_until_idle();
     window.update(|window, _| window.refresh());
     cx.run_until_idle();
@@ -1841,7 +1910,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             workspace.agent_panel.clone(),
         )
     });
-    if matches!(scenario, Scenario::Typing) {
+    if matches!(scenario, Scenario::Typing | Scenario::TypingNested) {
         window.update(|_, cx| {
             editor.update(cx, |editor, cx| {
                 editor.show_completions = true;
@@ -1879,7 +1948,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     );
     assert!(quads > 150, "expected a decorated frame, got {quads} quads");
     assert!(paths < 10, "vector paths should be rare, got {paths}");
-    if matches!(scenario, Scenario::Typing) {
+    if matches!(scenario, Scenario::Typing | Scenario::TypingNested) {
         assert!(shadows > 0, "the completion menu should cast a shadow");
     }
     if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1") {
@@ -1896,13 +1965,13 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             window.refresh();
             cx.notify();
         }),
-        Scenario::CursorBlink => cx.bench_renderer(editor.clone(), |editor, window, cx| {
+        Scenario::CursorBlink | Scenario::CursorBlinkNested => cx.bench_renderer(editor.clone(), |editor, window, cx| {
             step += 1;
             digest_scene(scenario, step, window);
             editor.cursor_visible = !editor.cursor_visible;
             cx.notify();
         }),
-        Scenario::Typing => cx.bench_renderer(editor.clone(), |editor, window, cx| {
+        Scenario::Typing | Scenario::TypingNested => cx.bench_renderer(editor.clone(), |editor, window, cx| {
             step += 1;
             digest_scene(scenario, step, window);
             if step.is_multiple_of(32) {
@@ -1961,7 +2030,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     assert!(step > 0, "no iterations were measured");
     window.update(|window, cx| {
         let completed = match scenario {
-            Scenario::Typing => editor.read(cx).edits,
+            Scenario::Typing | Scenario::TypingNested => editor.read(cx).edits,
             Scenario::EditorScroll => editor.read(cx).scrolls,
             Scenario::ProjectPanelNavigation => project_panel.read(cx).navigations,
             Scenario::AgentStreaming | Scenario::AgentStreamingLong => {
@@ -1972,7 +2041,10 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
                 assert_eq!(window.viewport_size(), resize_viewport(step));
                 step
             }
-            Scenario::FullRefresh | Scenario::CursorBlink | Scenario::Hover => step,
+            Scenario::FullRefresh
+            | Scenario::CursorBlink
+            | Scenario::CursorBlinkNested
+            | Scenario::Hover => step,
         };
         assert_eq!(completed, step, "{scenario} skipped or repeated work");
     });
