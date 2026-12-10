@@ -1,4 +1,4 @@
-use crate::shrink::ShrinkPolicy;
+use crate::shrink::{ShrinkPolicy, min_capacity};
 use std::{
     alloc::{self, handle_alloc_error},
     cell::Cell,
@@ -79,6 +79,25 @@ impl Chunk {
     }
 }
 
+/// How much of an [`Arena`] a draw allocated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaUse {
+    /// Bytes, counted through the end of the last chunk used.
+    pub bytes: usize,
+    /// Allocations.
+    pub elements: usize,
+}
+
+impl ArenaUse {
+    /// The larger of each count.
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.max(other.bytes),
+            elements: self.elements.max(other.elements),
+        }
+    }
+}
+
 pub struct Arena {
     chunks: Vec<Chunk>,
     elements: Vec<ArenaElement>,
@@ -93,7 +112,7 @@ pub struct Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        self.force_clear();
+        self.force_clear(ArenaUse::default());
     }
 }
 
@@ -143,8 +162,14 @@ impl Arena {
     /// draw's clear must not free memory the outer draw still references, so it is
     /// deferred: the outer draw's own clear will drop both draws' allocations.
     pub fn clear(&mut self) {
+        self.clear_keeping(ArenaUse::default());
+    }
+
+    /// Like [`Self::clear`], keeping room for at least `needed`: what the draws that use
+    /// the arena need, which can be more than the last one allocated.
+    pub fn clear_keeping(&mut self, needed: ArenaUse) {
         if self.scope_depth == 0 {
-            self.force_clear();
+            self.force_clear(needed);
         } else {
             log::debug!(
                 "deferring arena clear; {} enclosing scope(s) still active",
@@ -153,11 +178,30 @@ impl Arena {
         }
     }
 
-    fn force_clear(&mut self) {
+    /// What has been allocated since the arena was last cleared.
+    pub fn used(&self) -> ArenaUse {
+        let chunk = &self.chunks[self.current_chunk_index];
+        ArenaUse {
+            bytes: self.current_chunk_index * self.chunk_size.get()
+                + chunk.offset.addr().saturating_sub(chunk.start.addr()),
+            elements: self.elements.len(),
+        }
+    }
+
+    fn force_clear(&mut self, needed: ArenaUse) {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
-        self.shrink_elements.clear_vec(&mut self.elements);
-        let used_chunks = self.current_chunk_index + 1;
+        let used_elements = self.elements.len().max(needed.elements);
+        self.elements.clear();
+        if let Some(target) = self.shrink_elements.record(
+            used_elements,
+            self.elements.capacity(),
+            min_capacity::<ArenaElement>(),
+        ) {
+            self.elements.shrink_to(target);
+        }
+        let used_chunks =
+            (self.current_chunk_index + 1).max(needed.bytes.div_ceil(self.chunk_size.get()));
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }

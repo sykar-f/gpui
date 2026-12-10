@@ -152,6 +152,8 @@ pub struct TaffyLayoutEngine {
     node_high_water: usize,
     /// Builds the tree again, with storage for what the UI uses, after a spike grew it.
     shrink: ShrinkPolicy,
+    /// How many nodes were requested this frame.
+    requested_nodes: usize,
     /// How many times a node's Taffy style was set, which marks it and its ancestors dirty.
     #[cfg(test)]
     style_sets: usize,
@@ -356,6 +358,7 @@ impl TaffyLayoutEngine {
             layout_bounds_scratch_space: Vec::new(),
             node_high_water: 0,
             shrink: ShrinkPolicy::default(),
+            requested_nodes: 0,
             #[cfg(test)]
             style_sets: 0,
         }
@@ -401,16 +404,20 @@ impl TaffyLayoutEngine {
     }
 
     /// Ends the frame: nodes that weren't requested during it are evicted.
-    pub fn clear(&mut self) {
+    ///
+    /// `needed_nodes` is how many nodes drawing the whole window would request, which is more
+    /// than this frame requested when cached views were reused: the tree keeps room for them.
+    pub fn clear(&mut self, needed_nodes: usize) {
         self.node_high_water = self.node_high_water.max(self.taffy.total_node_count());
         self.restore_stale_stretches();
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
         self.frame_stamp += 1;
+        self.requested_nodes = 0;
         if self
             .shrink
             .record(
-                self.taffy.total_node_count(),
+                self.taffy.total_node_count().max(needed_nodes),
                 self.node_high_water,
                 MIN_RETAINED_LAYOUT_NODES,
             )
@@ -418,6 +425,11 @@ impl TaffyLayoutEngine {
         {
             self.release_storage();
         }
+    }
+
+    /// How many nodes were requested so far this frame.
+    pub(crate) fn requested_nodes(&self) -> usize {
+        self.requested_nodes
     }
 
     /// The nodes the tree holds: those requested last frame, and those kept for reuse.
@@ -558,6 +570,7 @@ impl TaffyLayoutEngine {
         let taffy = &mut self.taffy;
         let cache = &mut self.cache;
 
+        self.requested_nodes += 1;
         let frame = cache.frame;
         let scope = cache.scopes.entry(scope).or_default();
         let ordinal = scope.requested;

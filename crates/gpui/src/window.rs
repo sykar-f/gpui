@@ -30,6 +30,7 @@ use crate::{
     prelude::*, px, rems, size, transparent_black,
 };
 
+use crate::ArenaUse;
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
 use crate::shrink::{ShrinkPolicy, min_capacity};
@@ -471,6 +472,8 @@ pub struct ArenaClearNeeded {
     /// Identity of the arena that was drawn into. Only ever compared against
     /// another pointer in `clear`; never dereferenced.
     arena: *const RefCell<Arena>,
+    /// What the arena keeps room for when it is cleared: what each window's last draw needed.
+    needed: ArenaUse,
 }
 
 impl ArenaClearNeeded {
@@ -479,7 +482,13 @@ impl ArenaClearNeeded {
     fn new(arena: &RefCell<Arena>) -> Self {
         Self {
             arena: arena as *const RefCell<Arena>,
+            needed: ArenaUse::default(),
         }
+    }
+
+    /// Makes the clear keep room for `needed`.
+    fn keeping(self, needed: ArenaUse) -> Self {
+        Self { needed, ..self }
     }
 
     /// Clear the element arena of the App the draw ran against. If an enclosing
@@ -495,7 +504,7 @@ impl ArenaClearNeeded {
             std::ptr::eq(self.arena, &*cx.element_arena),
             "ArenaClearNeeded::clear called with a different App than the draw ran against"
         );
-        RefCell::borrow_mut(&cx.element_arena).clear();
+        RefCell::borrow_mut(&cx.element_arena).clear_keeping(self.needed);
     }
 }
 
@@ -1211,6 +1220,41 @@ pub(crate) struct DeferredDraw {
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+}
+
+/// What drawing a window from scratch needs of the storage that shrink policies manage. A
+/// frame that reuses cached views needs less itself; it adds what those views needed when they
+/// were last drawn, so that storage keeps room for the next frame that draws them again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FrameDemand {
+    pub(crate) layout_nodes: usize,
+    pub(crate) arena: ArenaUse,
+}
+
+impl FrameDemand {
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self {
+            layout_nodes: self.layout_nodes.max(other.layout_nodes),
+            arena: self.arena.max(other.arena),
+        }
+    }
+
+    /// What was needed between `start` and `self`, two points of one frame.
+    pub(crate) fn since(self, start: Self) -> Self {
+        Self {
+            layout_nodes: self.layout_nodes.saturating_sub(start.layout_nodes),
+            arena: ArenaUse {
+                bytes: self.arena.bytes.saturating_sub(start.arena.bytes),
+                elements: self.arena.elements.saturating_sub(start.arena.elements),
+            },
+        }
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.layout_nodes += other.layout_nodes;
+        self.arena.bytes += other.arena.bytes;
+        self.arena.elements += other.arena.elements;
+    }
 }
 
 pub(crate) struct Frame {
@@ -2099,6 +2143,10 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    /// What the cached views this frame reused needed when they were last drawn.
+    pub(crate) reused_demand: FrameDemand,
+    /// What drawing this window from scratch needed at its last draw.
+    demand: FrameDemand,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -3348,6 +3396,8 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            reused_demand: FrameDemand::default(),
+            demand: FrameDemand::default(),
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -4770,6 +4820,29 @@ impl Window {
         self.capslock
     }
 
+    /// What drawing the window from scratch would have needed so far in the frame being
+    /// drawn: what it allocated, plus what the cached views it reused needed when they were
+    /// last drawn.
+    pub(crate) fn demand_so_far(&self) -> FrameDemand {
+        let mut demand = FrameDemand {
+            layout_nodes: self
+                .layout_engine
+                .as_ref()
+                .map_or(0, |engine| engine.requested_nodes()),
+            arena: with_element_arena(|arena| arena.used()),
+        };
+        demand.add(self.reused_demand);
+        demand
+    }
+
+    /// The most that any window's last draw needed of storage the windows share.
+    fn windows_demand(&self, cx: &App) -> FrameDemand {
+        cx.windows
+            .values()
+            .flatten()
+            .fold(self.demand, |demand, window| demand.max(window.demand))
+    }
+
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
@@ -4785,6 +4858,7 @@ impl Window {
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
         self.text_style_stack.begin_frame();
+        self.reused_demand = FrameDemand::default();
 
         if self.platform_window.prepare_frame() {
             self.refresh();
@@ -4844,11 +4918,14 @@ impl Window {
                 self.glyph_cache.tile_bytes.tiles_removed();
                 self.line_glyph_cache.clear();
             }
-            // The last draw's elements are gone, so the pools hold every box they took.
+            // The last draw's elements are gone, so the pools hold every box they took. They
+            // are shared by the windows, so they keep room for the most any window's next
+            // draw from scratch would take.
             crate::elements::shrink_element_pools(
                 self.layout_engine
                     .as_ref()
-                    .map_or(0, |engine| engine.node_count()),
+                    .map_or(0, |engine| engine.node_count())
+                    .max(self.windows_demand(cx).layout_nodes),
             );
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
@@ -4894,7 +4971,11 @@ impl Window {
                 });
         }
 
-        self.layout_engine.as_mut().unwrap().clear();
+        self.demand = self.demand_so_far();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .clear(self.demand.layout_nodes);
         self.text_system().finish_frame();
         self.line_glyph_cache.finish_frame();
         self.path_tiles_cache.finish_frame();
@@ -4982,7 +5063,8 @@ impl Window {
 
         // Exit the scope to obtain the arena-clear token this draw owes; the
         // scope's teardown itself happens in `ElementArenaScope::drop`.
-        arena_scope.exit(&cx.element_arena)
+        let arena_demand = self.windows_demand(cx).arena;
+        arena_scope.exit(&cx.element_arena).keeping(arena_demand)
     }
 
     fn record_entities_accessed(&mut self, cx: &mut App) {
@@ -14223,6 +14305,122 @@ mod tests {
                 })
             },
         );
+    }
+
+    /// Many cells, enough that the arena, the layout tree and the element pools hold more
+    /// than a shrink policy leaves alone.
+    struct ManyCells;
+
+    impl Render for ManyCells {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_wrap()
+                .children((0..6_000).map(|cell| {
+                    div()
+                        .id(cell)
+                        .size(px(2.))
+                        .bg(hsla(0., 0., 0.5, 1.))
+                        .on_click(|_, _, _| {})
+                }))
+        }
+    }
+
+    /// A small part that changes in every frame next to a large cached view, as an editor
+    /// with a blinking cursor next to a cached panel.
+    struct TickerBesideCachedCells {
+        cells: Entity<ManyCells>,
+        tick: usize,
+    }
+
+    impl Render for TickerBesideCachedCells {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(4.))
+                        .w(px(1. + (self.tick % 7) as f32))
+                        .bg(hsla(0., 0., 0.5, 1.)),
+                )
+                .child(
+                    self.cells
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size_full()),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn test_steady_ui_with_a_cached_view_never_reallocates_storage(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| TickerBesideCachedCells {
+            cells: cx.new(|_| ManyCells),
+            tick: 0,
+        });
+        // Most frames draw the ticker and reuse the cells; a full refresh now and then draws
+        // the cells again, further apart than a shrink policy waits.
+        let full_refresh_every = crate::shrink::SHRINK_AFTER_USES as usize + 40;
+        assert_storage_stays_put(cx, 2 * full_refresh_every + 8, |frame, cx| {
+            if frame % full_refresh_every == 0 {
+                cx.update(|window, _| window.refresh());
+            } else {
+                view.update(cx, |view, cx| {
+                    view.tick += 1;
+                    cx.notify();
+                });
+            }
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        });
+    }
+
+    struct Ticker {
+        tick: usize,
+    }
+
+    impl Render for Ticker {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .h(px(4.))
+                .w(px(1. + (self.tick % 7) as f32))
+                .bg(hsla(0., 0., 0.5, 1.))
+        }
+    }
+
+    #[gpui::test]
+    fn test_small_window_does_not_shrink_what_a_large_one_needs(cx: &mut TestAppContext) {
+        let large = cx.add_window(|_, _| ManyCells);
+        let small = cx.add_window(|_, _| Ticker { tick: 0 });
+        let large_cx = &mut crate::VisualTestContext::from_window(large.into(), cx);
+        large_cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let shared_storage = |cx: &mut crate::VisualTestContext| {
+            cx.update(|_, cx| {
+                (
+                    cx.element_arena.borrow().capacity(),
+                    crate::elements::element_pool_capacities(),
+                )
+            })
+        };
+        let steady = shared_storage(large_cx);
+
+        // The small window animates in every frame while the large one stays still, then
+        // draws everything again.
+        let small_cx = &mut crate::VisualTestContext::from_window(small.into(), cx);
+        for _ in 0..crate::shrink::SHRINK_AFTER_USES + 40 {
+            small
+                .update(small_cx, |ticker, _, cx| {
+                    ticker.tick += 1;
+                    cx.notify();
+                })
+                .unwrap();
+            small_cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(shared_storage(small_cx), steady);
+        }
     }
 
     /// Paints an SVG icon at a size that grows by a pixel each time the view renders, as a

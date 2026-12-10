@@ -4,7 +4,7 @@ use crate::{
     LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
     StyleRefinement, TextStyle, WeakEntity,
 };
-use crate::{Empty, GroupHitboxes, HitboxId, Window};
+use crate::{Empty, GroupHitboxes, HitboxId, Window, window::FrameDemand};
 use anyhow::Result;
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use refineable::Refineable;
@@ -323,6 +323,9 @@ impl<V: View> ViewElement<V> {
 }
 
 struct ViewElementState {
+    /// What the view's last draw needed of the storage that shrink policies manage, which a
+    /// frame that reuses the view counts as its own.
+    demand: FrameDemand,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     /// The frames whose buffers `prepaint_range` and `paint_range` index. The ranges can
@@ -756,6 +759,7 @@ fn prepaint_view(
                 }) && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing;
                 if reusable && let Some(mut element_state) = element_state {
+                    window.reused_demand.add(element_state.demand);
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(
                         element_state.prepaint_range.clone(),
@@ -772,6 +776,7 @@ fn prepaint_view(
 
                 let prepaint_start = window.prepaint_index();
                 let first_hitbox_id = window.next_hitbox_id();
+                let demand_start = window.demand_so_far();
                 let ((element, accessed_entities), group_read) =
                     GroupHitboxes::track_reads(cx, |cx| {
                         cx.detect_accessed_entities(|cx| {
@@ -785,6 +790,7 @@ fn prepaint_view(
                             element
                         })
                     });
+                let demand = window.demand_so_far().since(demand_start);
                 let reads_ancestor_group =
                     group_read.is_some_and(|hitbox_id| hitbox_id.precedes(first_hitbox_id));
 
@@ -801,6 +807,7 @@ fn prepaint_view(
                 };
                 let element_state = match element_state {
                     Some(mut element_state) => {
+                        element_state.demand = demand;
                         element_state.replace_accessed_entities(accessed_entities);
                         element_state.prepaint_range = prepaint_start..prepaint_end;
                         element_state.prepaint_frame = window.rendered_frame_index + 1;
@@ -813,6 +820,7 @@ fn prepaint_view(
                     }
                     None => {
                         let mut element_state = ViewElementState {
+                            demand,
                             accessed_entities: FxHashSet::default(),
                             view_id: entity_id,
                             entity_readers: window.entity_readers.clone(),
