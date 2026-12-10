@@ -96,6 +96,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_apple: A sprite atlas page's texture starts at 128x128 and grows with the tiles placed in it, up to 1024x1024, instead of taking 1 MiB (monochrome) or 4 MiB (color) from its first tile. Filling a new page costs a few texture copies.
 - gpui: A cached view nested in another cached view is reused when the outer view is drawn again, instead of always being drawn with it, so a notification redraws only the notified view, its ancestors and the cached views that read what was notified. A nested cached view that shows state it is never notified about, such as a global or data shared through an `Rc<RefCell<_>>` with its parent, now keeps showing it as it was when its parent is drawn again: notify its entity, or call `Window::refresh`, which still draws every view.
 - gpui: Moving an active drag redraws the window reusing cached views, instead of drawing every view again on each pointer move. The window is still refreshed when a drag starts or ends and when the pointer moves onto other hitboxes, where drag-over styles change; a cached view whose drawing depends on the pointer position within one hitbox during a drag must be notified, for example from `on_drag_move`.
+- gpui: Showing a tooltip draws again only the view that owns the tooltip's element, and hiding one only redraws the window, instead of refreshing the window and drawing every view again.
 
 
 ### Fixed

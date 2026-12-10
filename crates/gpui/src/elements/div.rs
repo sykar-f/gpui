@@ -4425,8 +4425,10 @@ pub(crate) fn clear_active_tooltip(
     match active_tooltip.borrow_mut().take() {
         None => {}
         Some(ActiveTooltip::WaitingForShow { .. }) => {}
-        Some(ActiveTooltip::Visible { .. }) => window.refresh(),
-        Some(ActiveTooltip::WaitingForHide { .. }) => window.refresh(),
+        // The tooltip is drawn at the window root from its owner's request, which the
+        // window skips once the tooltip is cleared, so a frame is enough to hide it.
+        Some(ActiveTooltip::Visible { .. }) => window.request_redraw(),
+        Some(ActiveTooltip::WaitingForHide { .. }) => window.request_redraw(),
     }
 }
 
@@ -4442,7 +4444,7 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
     };
     if should_clear {
         active_tooltip.borrow_mut().take();
-        window.refresh();
+        window.request_redraw();
     }
 }
 
@@ -4518,6 +4520,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
                         &build_tooltip,
                         &check_is_hovered_during_prepaint,
                         Some(long_press_tooltip_active.clone()),
+                        current_view,
                         window,
                         cx,
                     ) {
@@ -4656,6 +4659,7 @@ fn handle_tooltip_mouse_move(
                             &build_tooltip,
                             &check_is_hovered_during_prepaint,
                             None,
+                            current_view,
                             window,
                             cx,
                         );
@@ -4678,6 +4682,7 @@ fn show_tooltip(
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
+    owner_view: EntityId,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -4713,7 +4718,9 @@ fn show_tooltip(
     });
     let did_show = new_tooltip.is_some();
     *active_tooltip.borrow_mut() = new_tooltip;
-    window.refresh();
+    // The owner registers the tooltip with the window when it is drawn, so only the
+    // view that drew it needs to be drawn again.
+    cx.notify(owner_view);
     did_show
 }
 
@@ -4775,7 +4782,7 @@ fn handle_tooltip_check_visible_and_update(
                         return;
                     };
                     if active_tooltip.borrow_mut().take().is_some() {
-                        cx.update(|window, _cx| window.refresh()).ok();
+                        cx.update(|window, _cx| window.request_redraw()).ok();
                     }
                 }
             });

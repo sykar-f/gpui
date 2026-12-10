@@ -1708,4 +1708,64 @@ mod tests {
         assert_eq!(reader_renders.get(), drawn + 1);
         assert_eq!(preview_origin(cx), None);
     }
+
+    /// Showing or hiding a tooltip draws the view that owns it again, and no other.
+    #[gpui::test]
+    fn tooltips_show_and_hide_without_drawing_other_cached_views(cx: &mut TestAppContext) {
+        struct TooltipView;
+
+        impl Render for TooltipView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).bg(rgb(0x00ffff))
+            }
+        }
+
+        struct Owner {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Owner {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .id("owner")
+                    .size_full()
+                    .bg(rgb(0x808080))
+                    .tooltip(|_, cx| cx.new(|_| TooltipView).into())
+            }
+        }
+
+        let owner_renders = Rc::new(Cell::new(0));
+        let owner: AnyView = cx
+            .new(|_| Owner {
+                renders: owner_renders.clone(),
+            })
+            .into();
+        let (window, reader_renders) = open_window_with_reader(vec![owner], cx);
+        draw(window, cx);
+        let tooltip_shown = |cx: &mut TestAppContext| {
+            painted_colors(window, cx).contains(&Hsla::from(rgb(0x00ffff)))
+        };
+
+        dispatch(window, mouse_move(10., 10., None), cx);
+        draw(window, cx);
+        let (reader_drawn, owner_drawn) = (reader_renders.get(), owner_renders.get());
+        let before = frames(window, cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(has_new_frame(window, before, cx));
+        draw(window, cx);
+        assert!(tooltip_shown(cx));
+        assert_eq!(owner_renders.get(), owner_drawn + 1);
+        assert_eq!(reader_renders.get(), reader_drawn);
+
+        let before = frames(window, cx);
+        dispatch(window, mouse_move(10., 150., None), cx);
+        cx.run_until_parked();
+        assert!(has_new_frame(window, before, cx));
+        draw(window, cx);
+        assert!(!tooltip_shown(cx));
+        assert_eq!(reader_renders.get(), reader_drawn);
+    }
 }
