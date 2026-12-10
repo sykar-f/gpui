@@ -121,6 +121,8 @@ struct LayoutStats {
     width_fallbacks: usize,
     /// Times `run_layouts` was cleared to make room.
     run_layout_clears: usize,
+    /// Fonts and sizes no longer cut since their pieces differed in two contexts.
+    distrusted_cuts: usize,
 }
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
@@ -206,6 +208,28 @@ struct LinePiece {
 }
 
 impl RunLayout {
+    /// Whether both have the same glyphs, fonts, string indices, advances and offsets, which
+    /// is all that `compose_line` sets lines from but a cut run's width.
+    fn same_glyphs(&self, other: &RunLayout) -> bool {
+        fn glyphs(
+            layout: &RunLayout,
+        ) -> impl Iterator<Item = (FontId, bool, GlyphId, u32, u64, u32)> + '_ {
+            layout.glyph_runs.iter().flat_map(|run| {
+                run.glyphs.iter().map(move |glyph| {
+                    (
+                        run.font_id,
+                        run.is_emoji,
+                        glyph.id,
+                        glyph.index,
+                        glyph.advance.to_bits(),
+                        glyph.y.to_bits(),
+                    )
+                })
+            })
+        }
+        glyphs(self).eq(glyphs(other))
+    }
+
     fn heap_size(&self, key_len: usize) -> usize {
         key_len
             + self
@@ -1034,6 +1058,13 @@ impl AppleTextSystemState {
         0
     }
 
+    /// Sets where runs in a font and size are cut, as a probe that misjudged it would.
+    #[cfg(test)]
+    fn set_space_cuts(&mut self, font_id: FontId, font_size: Pixels, cuts: u128) {
+        self.space_cuts
+            .insert((font_id, f32::from(font_size).to_bits()), cuts);
+    }
+
     /// The characters before which a run of printable ASCII in this font at this exact size
     /// may be cut after a space, as bits `1 << (byte - b' ')`.
     fn space_cuts(&mut self, font_id: FontId, font_size: Pixels) -> u128 {
@@ -1337,12 +1368,24 @@ impl AppleTextSystemState {
         {
             return;
         }
-        for (piece, layout) in pieces.iter().zip(layouts) {
+        for (piece_ix, (piece, layout)) in pieces.iter().zip(layouts).enumerate() {
             set_piece_key(&mut self.run_layout_key, text, font_size, font_runs, piece);
-            if !self
-                .run_layouts
-                .contains_key(self.run_layout_key.as_slice())
-            {
+            if let Some(cached) = self.run_layouts.get(self.run_layout_key.as_slice()) {
+                // A piece cut from a run, shaped where it was cached before and where it is
+                // now, must come out the same, or a cut that the probe allowed changes how
+                // CoreText shapes it, and composing lines from it would set it wrong.
+                let cut = piece.after_cut
+                    || pieces
+                        .get(piece_ix + 1)
+                        .is_some_and(|next| next.run_ix == piece.run_ix);
+                if cut && !cached.same_glyphs(&layout) {
+                    self.distrust_cuts(
+                        font_runs[piece.run_ix].font_id,
+                        run_font_size(font_size, piece.run_ix),
+                    );
+                    return;
+                }
+            } else {
                 let bytes = layout.heap_size(self.run_layout_key.len());
                 if self.run_layouts.len() >= MAX_RUN_LAYOUTS
                     || self.run_layout_bytes + bytes > MAX_RUN_LAYOUT_BYTES
@@ -1359,6 +1402,32 @@ impl AppleTextSystemState {
                     .insert(self.run_layout_key.as_slice().into(), layout);
             }
         }
+    }
+
+    /// Stops cutting runs in a font and size whose pieces came out of CoreText differently
+    /// in two contexts, and forgets every piece and run cached in it, any of which may have
+    /// been shaped in a context that changed it.
+    fn distrust_cuts(&mut self, font_id: FontId, font_size: Pixels) {
+        #[cfg(test)]
+        {
+            self.stats.distrusted_cuts += 1;
+        }
+        let size_key = (font_id, f32::from(font_size).to_bits());
+        if self.space_cuts.len() >= MAX_SIZED_FONTS && !self.space_cuts.contains_key(&size_key) {
+            self.space_cuts.clear();
+        }
+        self.space_cuts.insert(size_key, 0);
+        set_run_layout_key(&mut self.run_layout_key, font_id, font_size, "", false);
+        let prefix = self.run_layout_key.as_slice();
+        let mut removed = 0;
+        self.run_layouts.retain(|key, layout| {
+            let keep = !key.starts_with(prefix);
+            if !keep {
+                removed += layout.heap_size(key.len());
+            }
+            keep
+        });
+        self.run_layout_bytes -= removed;
     }
 
     fn layout_whole_line(
@@ -2825,6 +2894,7 @@ mod tests {
         let stats = state.stats;
         assert!(stats.composed_cut_lines > 3000, "{stats:?}");
         assert!(stats.width_fallbacks < 10, "{stats:?}");
+        assert_eq!(stats.distrusted_cuts, 0, "{stats:?}");
         assert!(max_width_error < 0.25, "{max_width_error}");
     }
 
@@ -2904,6 +2974,7 @@ mod tests {
                 state.stats
             );
             assert_eq!(state.stats.width_fallbacks, 0, "{name}: {:?}", state.stats);
+            assert_eq!(state.stats.distrusted_cuts, 0, "{name}: {:?}", state.stats);
             state.stats = Default::default();
         }
     }
@@ -3104,6 +3175,37 @@ mod tests {
         drop(compose);
         let cuts = state.space_cuts(zapfino, px(16.));
         assert_eq!(cut_positions("$10 the end", cuts), [4, 8]);
+    }
+
+    /// A font and size that the probe misjudged, here Helvetica allowed a cut before the `A`
+    /// it kerns after a space, show it as soon as a piece is cached from two contexts that
+    /// shape it differently, and are no longer cut, rather than drawing wrong positions.
+    #[test]
+    fn test_layout_line_stops_cutting_runs_whose_pieces_differ_in_context() {
+        let fonts = AppleTextSystem::new();
+        let helvetica = fonts.font_id(&font("Helvetica")).unwrap();
+        let mut state = fonts.0.write();
+        let size = px(16.);
+        state.set_space_cuts(helvetica, size, ALL_SPACE_CUTS);
+        let lines = [
+            // The piece "Say " is shaped before a kerned `A`, then before `h`, as the line is
+            // shaped whole and its pieces cached.
+            "I Say A word and I Say hello to you",
+            // Composed from cached pieces, this would set "Say " as before `A`.
+            "Then I Say hello to you and more",
+            "I Say A word, Yes, To you, and I Say hello again",
+        ];
+        for text in lines {
+            let runs = [FontRun {
+                font_id: helvetica,
+                len: text.len(),
+            }];
+            let layout = state.layout_line(text, size, &runs);
+            let whole = state.layout_whole_line(text, size, &runs, None);
+            assert_layouts_equal(&layout, &whole, &|| text.to_string());
+        }
+        assert_eq!(state.space_cuts[&(helvetica, 16f32.to_bits())], 0);
+        assert_eq!(state.stats.distrusted_cuts, 1);
     }
 
     #[test]
