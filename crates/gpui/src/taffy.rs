@@ -1,6 +1,6 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
-    Point, Size, Style, Window, size,
+    Point, Size, Style, StyleRefinement, Window, size,
     util::{
         ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
         round_to_device_pixel,
@@ -212,11 +212,55 @@ struct LayoutScope {
 
 struct CachedNode {
     /// What the node's Taffy style was converted from, compared before converting again.
-    style: LayoutStyle,
+    source: LayoutSource,
     /// The last frame the node was requested in.
     frame: u64,
     /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
     stretched: bool,
+}
+
+/// What a node's Taffy style was converted from.
+enum LayoutSource {
+    /// The style's layout fields.
+    Resolved(LayoutStyle),
+    /// The layout fields of the refinement that `Style::default()` was refined with to
+    /// give the style. Comparing these is cheaper: most of them are `None`.
+    Refined(LayoutRefinement),
+}
+
+impl LayoutSource {
+    fn new(
+        style: LayoutStyle,
+        refinement: Option<&StyleRefinement>,
+        rem_size: Pixels,
+        scale_factor: f32,
+    ) -> Self {
+        match refinement {
+            Some(refinement) => {
+                Self::Refined(LayoutRefinement::new(refinement, rem_size, scale_factor))
+            }
+            None => Self::Resolved(style),
+        }
+    }
+
+    /// Whether a style converts to the same Taffy style as the source did. With a
+    /// refinement, `style` must be `Style::default()` refined with it.
+    #[inline]
+    fn matches(
+        &self,
+        style: &Style,
+        refinement: Option<&StyleRefinement>,
+        rem_size: Pixels,
+        scale_factor: f32,
+    ) -> bool {
+        match (self, refinement) {
+            (Self::Refined(source), Some(refinement)) => {
+                source.matches(refinement, rem_size, scale_factor)
+            }
+            (Self::Resolved(source), _) => source.matches(style, rem_size, scale_factor),
+            (Self::Refined(_), None) => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -304,15 +348,25 @@ impl TaffyLayoutEngine {
         node
     }
 
+    /// Requests a node for `style`. If `refinement` is given, `style` must be
+    /// `Style::default()` refined with it.
     pub fn request_layout(
         &mut self,
         (scope, position): (PathHash, u64),
         style: &Style,
+        refinement: Option<&StyleRefinement>,
         rem_size: Pixels,
         scale_factor: f32,
         children: &[LayoutId],
     ) -> LayoutId {
-        let id = self.acquire_node((scope, position), style, rem_size, scale_factor, children);
+        let id = self.acquire_node(
+            (scope, position),
+            style,
+            refinement,
+            rem_size,
+            scale_factor,
+            children,
+        );
         if self.contexts.remove(node_key(id)).is_some() {
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
@@ -342,7 +396,7 @@ impl TaffyLayoutEngine {
             ) -> Size<Pixels>
             + 'static,
     {
-        let id = self.acquire_node((scope, position), style, rem_size, scale_factor, &[]);
+        let id = self.acquire_node((scope, position), style, None, rem_size, scale_factor, &[]);
         let key_id = node_key(id);
         // A measure that measures the same as the node's previous one keeps the sizes
         // Taffy cached from it; any other must invalidate them. Updating a same-type
@@ -369,6 +423,7 @@ impl TaffyLayoutEngine {
         &mut self,
         (scope, position): (PathHash, u64),
         style: &Style,
+        refinement: Option<&StyleRefinement>,
         rem_size: Pixels,
         scale_factor: f32,
         children: &[LayoutId],
@@ -402,12 +457,33 @@ impl TaffyLayoutEngine {
                 node.frame, frame,
                 "layout node requested twice in one frame"
             );
-            if node.stretched || !node.style.matches(style, rem_size, scale_factor) {
-                node.style = LayoutStyle::new(style, rem_size, scale_factor);
+            if node.stretched
+                || !node
+                    .source
+                    .matches(style, refinement, rem_size, scale_factor)
+            {
+                let layout_style = LayoutStyle::new(style, rem_size, scale_factor);
+                let taffy_style = layout_style.to_taffy();
+                node.source = LayoutSource::new(layout_style, refinement, rem_size, scale_factor);
                 node.stretched = false;
-                let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
                     taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
+                }
+            } else {
+                #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+                assert_eq!(
+                    taffy.style(id).expect(EXPECT_MESSAGE),
+                    &LayoutStyle::new(style, rem_size, scale_factor).to_taffy(),
+                    "a layout node's style was kept although its element's style converts \
+                     to a different one"
+                );
+                if let (LayoutSource::Resolved(_), Some(refinement)) = (&node.source, refinement) {
+                    // Compares the refinement next time, which is cheaper.
+                    node.source = LayoutSource::Refined(LayoutRefinement::new(
+                        refinement,
+                        rem_size,
+                        scale_factor,
+                    ));
                 }
             }
             if !taffy.child_ids(id).eq(children.iter().copied()) {
@@ -415,18 +491,19 @@ impl TaffyLayoutEngine {
             }
             id
         } else {
-            let style = LayoutStyle::new(style, rem_size, scale_factor);
-            let taffy_style = style.to_taffy();
+            let layout_style = LayoutStyle::new(style, rem_size, scale_factor);
+            let taffy_style = layout_style.to_taffy();
+            let source = LayoutSource::new(layout_style, refinement, rem_size, scale_factor);
             let id = if let Some(id) = cache.free_nodes.pop() {
                 taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
                 let node = &mut cache.nodes[node_key(id)];
-                node.style = style;
+                node.source = source;
                 node.stretched = false;
                 id
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
                 let node = CachedNode {
-                    style,
+                    source,
                     frame,
                     stretched: false,
                 };
@@ -849,9 +926,11 @@ trait ToTaffy<Output> {
 }
 
 // Conversion reads the copied fields, not `Style`, so a field can't affect layout
-// without also being compared to decide whether to convert again.
+// without also being compared to decide whether to convert again. The same list gives
+// the fields of a `StyleRefinement` those fields are refined from, so a field can't
+// affect layout without also being compared when a request names its refinement.
 macro_rules! layout_style {
-    ($($field:ident: $field_type:ty),* $(,)?) => {
+    ($($field:ident: $field_type:ty => $refinement_type:ty),* $(,)?) => {
         /// The fields of a [`Style`] that affect layout, and what their lengths are
         /// resolved against.
         #[derive(Clone, Debug)]
@@ -876,35 +955,67 @@ macro_rules! layout_style {
                     $(&& self.$field == style.$field)*
             }
         }
+
+        /// The fields of a [`StyleRefinement`] that refine the fields of a [`Style`]
+        /// that affect layout, and what their lengths are resolved against. Refining
+        /// `Style::default()` with two refinements whose fields here are equal gives two
+        /// styles whose fields in [`LayoutStyle`] are equal.
+        #[derive(Clone, Debug)]
+        struct LayoutRefinement {
+            rem_size: Pixels,
+            scale_factor: f32,
+            $($field: $refinement_type,)*
+        }
+
+        impl LayoutRefinement {
+            fn new(refinement: &StyleRefinement, rem_size: Pixels, scale_factor: f32) -> Self {
+                Self {
+                    rem_size,
+                    scale_factor,
+                    $($field: Clone::clone(&refinement.$field),)*
+                }
+            }
+
+            fn matches(
+                &self,
+                refinement: &StyleRefinement,
+                rem_size: Pixels,
+                scale_factor: f32,
+            ) -> bool {
+                self.rem_size == rem_size
+                    && self.scale_factor == scale_factor
+                    $(&& self.$field == refinement.$field)*
+            }
+        }
     };
 }
 
 layout_style! {
-    display: crate::Display,
-    overflow: Point<crate::Overflow>,
-    scrollbar_width: AbsoluteLength,
-    position: crate::Position,
-    inset: Edges<Length>,
-    size: Size<Length>,
-    min_size: Size<Length>,
-    max_size: Size<Length>,
-    aspect_ratio: Option<f32>,
-    margin: Edges<Length>,
-    padding: Edges<DefiniteLength>,
-    border_widths: Edges<AbsoluteLength>,
-    align_items: Option<crate::AlignItems>,
-    align_self: Option<crate::AlignSelf>,
-    align_content: Option<crate::AlignContent>,
-    justify_content: Option<crate::JustifyContent>,
-    gap: Size<DefiniteLength>,
-    flex_direction: crate::FlexDirection,
-    flex_wrap: crate::FlexWrap,
-    flex_basis: Length,
-    flex_grow: f32,
-    flex_shrink: f32,
-    grid_rows: Option<GridTemplate>,
-    grid_cols: Option<GridTemplate>,
-    grid_location: Option<crate::GridLocation>,
+    display: crate::Display => Option<crate::Display>,
+    overflow: Point<crate::Overflow> => crate::PointRefinement<crate::Overflow>,
+    scrollbar_width: AbsoluteLength => Option<AbsoluteLength>,
+    position: crate::Position => Option<crate::Position>,
+    inset: Edges<Length> => crate::EdgesRefinement<Length>,
+    size: Size<Length> => crate::SizeRefinement<Length>,
+    min_size: Size<Length> => crate::SizeRefinement<Length>,
+    max_size: Size<Length> => crate::SizeRefinement<Length>,
+    aspect_ratio: Option<f32> => Option<f32>,
+    margin: Edges<Length> => crate::EdgesRefinement<Length>,
+    padding: Edges<DefiniteLength> => crate::EdgesRefinement<DefiniteLength>,
+    border_widths: Edges<AbsoluteLength> => crate::EdgesRefinement<AbsoluteLength>,
+    align_items: Option<crate::AlignItems> => Option<crate::AlignItems>,
+    align_self: Option<crate::AlignSelf> => Option<crate::AlignSelf>,
+    align_content: Option<crate::AlignContent> => Option<crate::AlignContent>,
+    justify_content: Option<crate::JustifyContent> => Option<crate::JustifyContent>,
+    gap: Size<DefiniteLength> => crate::SizeRefinement<DefiniteLength>,
+    flex_direction: crate::FlexDirection => Option<crate::FlexDirection>,
+    flex_wrap: crate::FlexWrap => Option<crate::FlexWrap>,
+    flex_basis: Length => Option<Length>,
+    flex_grow: f32 => Option<f32>,
+    flex_shrink: f32 => Option<f32>,
+    grid_rows: Option<GridTemplate> => Option<GridTemplate>,
+    grid_cols: Option<GridTemplate> => Option<GridTemplate>,
+    grid_location: Option<crate::GridLocation> => Option<crate::GridLocation>,
 }
 
 impl LayoutStyle {
@@ -2017,6 +2128,198 @@ mod tests {
             [size(px(50.), px(10.)), size(px(150.), px(10.))]
         );
         assert_eq!(quarter[0].size, size(px(75.), px(10.)));
+    }
+
+    #[crate::test]
+    fn node_switches_between_refined_and_state_styled_elements(cx: &mut TestAppContext) {
+        // A div without state styles is compared through its refinement, one with a hover
+        // style through its resolved style. The same node serves both in turn.
+        let sized = |width: f32, hover: bool| {
+            frame(move |_| {
+                use crate::prelude::FluentBuilder as _;
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .w(px(width))
+                            .h(px(10.))
+                            .when(hover, |div| div.hover(|style| style.h(px(30.))))
+                            .debug_selector(|| "sized".into()),
+                    )
+                    .into_any_element()
+            })
+        };
+        assert_frames_match_uncached(
+            cx,
+            vec![
+                sized(40., false),
+                sized(40., false),
+                sized(50., true),
+                sized(50., true),
+                sized(50., false),
+                sized(50., false),
+                sized(60., false),
+                sized(60., true),
+                sized(40., false),
+            ],
+        );
+    }
+
+    #[crate::test]
+    fn refinements_that_resolve_alike_keep_the_layout(cx: &mut TestAppContext) {
+        // Each frame refines the child differently into the same style, or a different one.
+        let child = |refine: fn(crate::Div) -> crate::Div| {
+            frame(move |_| {
+                div()
+                    .flex()
+                    .child(refine(div().debug_selector(|| "child".into())))
+                    .into_any_element()
+            })
+        };
+        assert_frames_match_uncached(
+            cx,
+            vec![
+                child(|div| div.size(px(20.))),
+                child(|div| div.w(px(20.)).h(px(20.))),
+                child(|div| div.size(px(20.)).flex_row()),
+                child(|div| div.size(px(20.)).flex_col()),
+                child(|div| div.size(px(20.)).p(px(0.))),
+                child(|div| div.size(px(20.)).p(px(2.))),
+                child(|div| div.size(px(20.)).p(px(2.)).w_auto()),
+                child(|div| div.size(px(20.))),
+            ],
+        );
+    }
+
+    fn debug_bounds(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        selector: &str,
+    ) -> Bounds<Pixels> {
+        cx.update_window(window, |_, window, _| {
+            window.rendered_frame.debug_bounds[selector]
+        })
+        .unwrap()
+    }
+
+    fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    #[crate::test]
+    fn focus_style_that_changes_layout_applies_when_focus_changes(cx: &mut TestAppContext) {
+        let handle = cx.update(|cx| cx.focus_handle());
+        let frames: Rc<Vec<Frame>> = Rc::new(vec![frame({
+            let handle = handle.clone();
+            move |_| {
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .id("focusable")
+                            .track_focus(&handle)
+                            .w(px(40.))
+                            .h(px(10.))
+                            .focus(|style| style.w(px(80.)))
+                            .debug_selector(|| "focusable".into()),
+                    )
+                    .into_any_element()
+            }
+        })]);
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+                frame: Rc::new(Cell::new(0)),
+                frames,
+            })
+            .into();
+        let mut widths = Vec::new();
+        for focused in [false, true, true, false, false] {
+            cx.update_window(window, |_, window, cx| {
+                if focused {
+                    window.focus(&handle, cx);
+                } else {
+                    window.blur(cx);
+                }
+            })
+            .unwrap();
+            draw(cx, window);
+            widths.push(debug_bounds(cx, window, "focusable").size.width);
+        }
+        assert_eq!(widths, [px(40.), px(80.), px(80.), px(40.), px(40.)]);
+    }
+
+    #[crate::test]
+    fn hover_style_that_changes_layout_applies_when_hover_changes(cx: &mut TestAppContext) {
+        let frames: Rc<Vec<Frame>> = Rc::new(vec![frame(|_| {
+            div()
+                .flex()
+                .child(
+                    div()
+                        .id("hoverable")
+                        .w(px(40.))
+                        .h(px(10.))
+                        .hover(|style| style.h(px(30.)))
+                        .debug_selector(|| "hoverable".into()),
+                )
+                .into_any_element()
+        })]);
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+                frame: Rc::new(Cell::new(0)),
+                frames,
+            })
+            .into();
+        let mut heights = Vec::new();
+        for position in [(5., 5.), (6., 5.), (300., 300.), (301., 300.), (5., 5.)] {
+            cx.update_window(window, |_, window, cx| {
+                window.simulate_mouse_move(point(px(position.0), px(position.1)), cx);
+            })
+            .unwrap();
+            draw(cx, window);
+            heights.push(debug_bounds(cx, window, "hoverable").size.height);
+        }
+        assert_eq!(heights, [px(30.), px(30.), px(10.), px(10.), px(30.)]);
+    }
+
+    #[crate::test]
+    fn unchanged_root_fills_the_window_after_each_resize(cx: &mut TestAppContext) {
+        let frames: Rc<Vec<Frame>> = Rc::new(vec![frame(|_| {
+            div()
+                .flex()
+                .child(div().size_full().debug_selector(|| "child".into()))
+                .into_any_element()
+        })]);
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+                frame: Rc::new(Cell::new(0)),
+                frames,
+            })
+            .into();
+        let mut sizes = Vec::new();
+        for window_size in [
+            size(px(800.), px(600.)),
+            size(px(500.), px(400.)),
+            size(px(500.), px(400.)),
+            size(px(900.), px(400.)),
+        ] {
+            cx.simulate_window_resize(window, window_size);
+            draw(cx, window);
+            sizes.push(debug_bounds(cx, window, "child").size);
+        }
+        assert_eq!(
+            sizes,
+            [
+                size(px(800.), px(600.)),
+                size(px(500.), px(400.)),
+                size(px(500.), px(400.)),
+                size(px(900.), px(400.)),
+            ]
+        );
     }
 
     #[test]

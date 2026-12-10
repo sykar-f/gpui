@@ -2256,14 +2256,19 @@ impl Element for Div {
                 computed_style,
                 window,
                 cx,
-                |style, shared_text_style, window, cx| {
+                |style, shared_text_style, refinement, window, cx| {
                     window.with_shared_text_style(&style.text, shared_text_style, |window| {
                         child_layout_ids = self
                             .children
                             .iter_mut()
                             .map(|child| child.request_layout(window, cx))
                             .collect::<SmallVec<_>>();
-                        window.request_layout_by_ref(style, child_layout_ids.iter().copied(), cx)
+                        window.request_refined_layout(
+                            style,
+                            refinement,
+                            child_layout_ids.iter().copied(),
+                            cx,
+                        )
                     })
                 },
             )
@@ -2625,6 +2630,10 @@ impl Interactivity {
     /// If `computed_style` is given, the style is computed there, and left there for
     /// [`Self::prepaint_with_computed_style`] and [`Self::paint_with_computed_style`] when
     /// they would compute the same one; otherwise it is set to `None`.
+    ///
+    /// `f` is also given the refinement the style was computed from when the style is
+    /// `Style::default()` refined with the base style alone (see
+    /// [`Window::request_refined_layout`]).
     pub(crate) fn request_layout_by_ref(
         &mut self,
         global_id: Option<&GlobalElementId>,
@@ -2632,7 +2641,13 @@ impl Interactivity {
         computed_style: Option<&mut Option<ComputedStyle>>,
         window: &mut Window,
         cx: &mut App,
-        f: impl FnOnce(&Style, Option<&Cell<SharedTextStyle>>, &mut Window, &mut App) -> LayoutId,
+        f: impl FnOnce(
+            &Style,
+            Option<&Cell<SharedTextStyle>>,
+            Option<&StyleRefinement>,
+            &mut Window,
+            &mut App,
+        ) -> LayoutId,
     ) -> LayoutId {
         self.request_layout_with_state(
             global_id,
@@ -2646,6 +2661,7 @@ impl Interactivity {
                     f(
                         &computed_style.style,
                         Some(&computed_style.text_style),
+                        Some(&this.base_style),
                         window,
                         cx,
                     )
@@ -2656,7 +2672,9 @@ impl Interactivity {
                     }
                     let mut style = Style::default();
                     this.refine_style(&mut style, None, element_state, window, cx);
-                    f(&style, None, window, cx)
+                    // Without a hitbox, only the state styles refine the base style further.
+                    let refinement = (!this.style_depends_on_state()).then_some(&*this.base_style);
+                    f(&style, None, refinement, window, cx)
                 }
             },
         )

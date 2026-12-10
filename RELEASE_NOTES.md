@@ -76,6 +76,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Elements that set no key context, focus handle or view and register no keyboard or action listeners, such as plain `div`s, `svg`, `img` and text, no longer add a node to the dispatch tree each frame; they share their nearest ancestor's. Custom elements keep their own node unless they override the hidden `Element::needs_dispatch_node` method to return `false`, and debug builds panic if such an element then writes to the dispatch tree.
 - gpui: A mouse event calls only the mouse listeners registered for its event type, instead of calling every listener of the window twice for each to check the type.
 - gpui: A hitbox is clipped to its content mask once, when it is inserted, instead of on every mouse event.
+- gpui: A `div` without hover, active, focus or group styles tells whether its layout node's style changed by comparing the layout fields of its style refinement, mostly unset, instead of those of its resolved style.
+
 
 ### Fixed
 

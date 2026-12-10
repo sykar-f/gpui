@@ -21,8 +21,8 @@ use crate::{
     PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
     RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
-    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextAlign,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, StyleRefinement, SubpixelSprite,
+    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextAlign,
     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
@@ -6556,6 +6556,20 @@ impl Window {
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
+        self.request_refined_layout(style, None, children, cx)
+    }
+
+    /// Like [`Self::request_layout_by_ref`]. If `refinement` is given, `style` must be
+    /// `Style::default()` refined with it: a retained node then compares the
+    /// refinement's few set fields, not the style's, to tell whether its style changed.
+    #[must_use]
+    pub(crate) fn request_refined_layout(
+        &mut self,
+        style: &Style,
+        refinement: Option<&StyleRefinement>,
+        children: impl IntoIterator<Item = LayoutId>,
+        cx: &mut App,
+    ) -> LayoutId {
         self.invalidator.debug_assert_prepaint();
 
         cx.layout_id_buffer.clear();
@@ -6567,6 +6581,7 @@ impl Window {
         self.layout_engine.as_mut().unwrap().request_layout(
             scope,
             style,
+            refinement,
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,
